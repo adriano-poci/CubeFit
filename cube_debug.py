@@ -31,6 +31,8 @@ from typing import Optional, Sequence
 import matplotlib.pyplot as plt
 import matplotlib.gridspec as gridspec
 from scipy.optimize import minimize
+from concurrent.futures import ProcessPoolExecutor, as_completed
+import multiprocessing as mp
 
 from CubeFit.hdf5_manager import open_h5
 from CubeFit.hypercube_builder import read_global_column_energy
@@ -40,6 +42,7 @@ from CubeFit.live_fit_dashboard import (
     render_aperture_fits_with_x,
     render_sfh_from_x,
 )
+from CubeFit import streaming_nnls_constrained as snc
 from dynamics.IFU.Functions import Plot, Geometric
 
 POT = Plot()
@@ -4599,5 +4602,1045 @@ def diagnose_unique_young_features(h5_path: str, continuum_order: int = 4,
         feature_amplitude=feature_amp, control_amplitude=control_amp,
         delta_amplitude=delta_amp, feature_power=feature_power,
         control_power=control_power, cache_path=cache_path)
+
+# ------------------------------------------------------------------------------
+
+def _infer_population_groups(X: np.ndarray,
+    rtol: float = 1e-12, atol: float | None = None
+    ) -> tuple[np.ndarray, list]:
+    """
+    Infer tied population groups from an expanded physical solution.
+
+    Positive physical components with numerically identical SSP vectors are
+    grouped. Zero rows remain separate because equality of zero solutions does
+    not demonstrate population tying.
+
+    Parameters
+    ----------
+    X : ndarray
+        Physical solution with shape ``(C, P)``.
+    rtol : float, optional
+        Relative comparison tolerance. Default is ``1e-12``.
+    atol : float, optional
+        Absolute comparison tolerance. If None, derive it from the solution
+        amplitude.
+
+    Returns
+    -------
+    component_slot : ndarray
+        Fitted population-group index of every physical component.
+    groups : list
+        Physical component indices belonging to every fitted group.
+
+    Raises
+    ------
+    ValueError
+        If ``X`` is invalid.
+
+    Examples
+    --------
+    >>> component_slot, groups = _infer_population_groups(X)
+    """
+    X = np.asarray(X, dtype=np.float64)
+
+    if X.ndim != 2:
+        raise ValueError("X must have shape (C, P).")
+    if np.any(~np.isfinite(X)):
+        raise ValueError("X contains non-finite values.")
+
+    C = int(X.shape[0])
+
+    if atol is None:
+        scale = max(float(np.max(np.abs(X))), 1.0)
+        atol = 1e-13*scale
+
+    atol = float(atol)
+    assigned = np.zeros(C, dtype=bool)
+    groups = []
+
+    for cc in range(C):
+        if assigned[cc]:
+            continue
+
+        row = X[cc]
+        row_mass = float(np.sum(np.abs(row)))
+
+        if row_mass <= atol:
+            members = np.asarray([cc], dtype=np.int64)
+        else:
+            members = [cc]
+
+            for dd in range(cc+1, C):
+                if assigned[dd]:
+                    continue
+
+                other_mass = float(np.sum(np.abs(X[dd])))
+
+                if other_mass <= atol:
+                    continue
+
+                if np.allclose(
+                    row, X[dd], rtol=rtol, atol=atol):
+                    members.append(dd)
+
+            members = np.asarray(members, dtype=np.int64)
+
+        assigned[members] = True
+        groups.append(members)
+
+    component_slot = np.empty(C, dtype=np.int64)
+
+    for gg, members in enumerate(groups):
+        component_slot[members] = gg
+
+    return component_slot, groups
+
+
+def _young_necessity_worker(h5_path: str, batch: list,
+    fit_wave: np.ndarray, spatial_fit: np.ndarray,
+    X: np.ndarray, component_slot: np.ndarray,
+    affected_groups: np.ndarray, young_pop: np.ndarray,
+    old_candidates: np.ndarray, reconstruct_full: bool) -> dict:
+    """
+    Accumulate local young-population necessity products.
+
+    Each worker reads the required HyperCube chunks once per spatial tile. It
+    constructs the young contribution and the old-replacement design matrix.
+    If no valid ``/ModelCube`` exists, it simultaneously reconstructs the
+    complete fitted model during the same pass.
+
+    Parameters
+    ----------
+    h5_path : str
+        CubeFit HDF5 path.
+    batch : list
+        Spatial ``(s0, s1)`` ranges assigned to this worker.
+    fit_wave : ndarray
+        Boolean fitted-wavelength mask.
+    spatial_fit : ndarray
+        Boolean fitted-aperture mask.
+    X : ndarray
+        Expanded physical solution with shape ``(C, P)``.
+    component_slot : ndarray
+        Fitted population-group index of every physical component.
+    affected_groups : ndarray
+        Population groups containing young mass.
+    young_pop : ndarray
+        Boolean young-SSP mask.
+    old_candidates : ndarray
+        Old SSP indices allowed in the replacement.
+    reconstruct_full : bool
+        Reconstruct the complete fitted model during this pass.
+
+    Returns
+    -------
+    result : dict
+        Partial model products and local normal-equation products.
+
+    Raises
+    ------
+    RuntimeError
+        If stored dimensions or uncertainties are invalid.
+    ValueError
+        If supplied dimensions are inconsistent.
+
+    Examples
+    --------
+    Called internally by ``diagnose_young_necessity``.
+    """
+    X = np.asarray(X, dtype=np.float64)
+    component_slot = np.asarray(
+        component_slot, dtype=np.int64).ravel()
+    affected_groups = np.asarray(
+        affected_groups, dtype=np.int64).ravel()
+    young_pop = np.asarray(
+        young_pop, dtype=bool).ravel()
+    old_candidates = np.asarray(
+        old_candidates, dtype=np.int64).ravel()
+    fit_wave = np.asarray(
+        fit_wave, dtype=bool).ravel()
+    spatial_fit = np.asarray(
+        spatial_fit, dtype=bool).ravel()
+
+    C, P = X.shape
+    n_old = int(old_candidates.size)
+    n_group = int(affected_groups.size)
+    n_var = n_group*n_old
+
+    group_lookup = {
+        int(gg): ii for ii, gg in enumerate(affected_groups)}
+
+    # When reconstructing the full model, every active fitted coefficient is
+    # required. Otherwise only young and replacement columns are required.
+    if reconstruct_full:
+        required = X != 0.0
+    else:
+        required = np.zeros_like(X, dtype=bool)
+
+    young_idx = np.flatnonzero(young_pop)
+
+    for gg in affected_groups:
+        members = np.flatnonzero(
+            component_slot == int(gg))
+
+        required[np.ix_(members, old_candidates)] = True
+        required[np.ix_(members, young_idx)] = True
+
+    with open_h5(h5_path, role="reader") as f:
+        H = f["/HyperCube/models"]
+        data_dset = f["/DataCube"]
+
+        S, C_disk, P_disk, L = map(int, H.shape)
+
+        if C_disk != C or P_disk != P:
+            raise RuntimeError(
+                "HyperCube dimensions are inconsistent with X.")
+
+        if data_dset.shape != (S, L):
+            raise RuntimeError(
+                "DataCube dimensions are inconsistent with HyperCube.")
+
+        if fit_wave.size != L or spatial_fit.size != S:
+            raise ValueError(
+                "Spectral or spatial mask dimensions are inconsistent.")
+
+        weighted = "/ErrorCube" in f
+
+        if H.chunks is None:
+            c_chunk = 1
+            p_chunk = P
+        else:
+            c_chunk = int(H.chunks[1])
+            p_chunk = int(H.chunks[2])
+
+        support_c, support_p = np.nonzero(required)
+        requests = set()
+
+        for cc, pp in zip(support_c, support_p):
+            requests.add((
+                int(cc)//c_chunk,
+                int(pp)//p_chunk))
+
+        requests = sorted(requests)
+        tiles = []
+
+        for s0, s1 in batch:
+            n_spat = int(s1-s0)
+
+            model_full = (
+                np.zeros((n_spat, L), dtype=np.float64)
+                if reconstruct_full else None)
+
+            model_young = np.zeros(
+                (n_spat, L), dtype=np.float64)
+
+            B = np.zeros(
+                (n_spat, n_var, L), dtype=np.float64)
+
+            for c_id, p_id in requests:
+                c0 = c_id*c_chunk
+                p0 = p_id*p_chunk
+                c1 = min(c0+c_chunk, C)
+                p1 = min(p0+p_chunk, P)
+
+                slab = np.asarray(
+                    H[s0:s1, c0:c1, p0:p1, :],
+                    dtype=np.float32, order="C")
+
+                x_block = X[c0:c1, p0:p1]
+
+                if reconstruct_full and np.any(x_block):
+                    model_full += np.tensordot(
+                        slab, x_block,
+                        axes=([1, 2], [0, 1]))
+
+                local_young = young_pop[p0:p1]
+
+                if np.any(local_young):
+                    x_young = x_block[:, local_young]
+
+                    if np.any(x_young):
+                        model_young += np.tensordot(
+                            slab[:, :, local_young, :],
+                            x_young,
+                            axes=([1, 2], [0, 1]))
+
+                in_chunk = (
+                    (old_candidates >= p0)
+                    & (old_candidates < p1))
+
+                for cc in range(c0, c1):
+                    gg = int(component_slot[cc])
+
+                    if gg not in group_lookup:
+                        continue
+
+                    lc = cc-c0
+                    group_pos = group_lookup[gg]
+
+                    for old_pos in np.flatnonzero(in_chunk):
+                        pp = int(old_candidates[old_pos])
+                        lp = pp-p0
+                        vv = group_pos*n_old+int(old_pos)
+
+                        B[:, vv, :] += slab[:, lc, lp, :]
+
+                del slab
+
+            data = np.asarray(
+                data_dset[s0:s1, :], dtype=np.float64)
+
+            if weighted:
+                sigma = np.asarray(
+                    f["/ErrorCube"][s0:s1, :],
+                    dtype=np.float64)
+
+                if np.any(~np.isfinite(sigma)) \
+                    or np.any(sigma <= 0.0):
+                    raise RuntimeError(
+                        "Invalid uncertainties in /ErrorCube.")
+            else:
+                sigma = np.ones(
+                    (n_spat, L), dtype=np.float64)
+
+            if reconstruct_full:
+                residual_model = model_full
+            else:
+                residual_model = np.asarray(
+                    f["/ModelCube"][s0:s1, :],
+                    dtype=np.float64)
+
+            valid = (
+                spatial_fit[s0:s1, None]
+                & fit_wave[None, :]
+                & np.isfinite(data)
+                & np.isfinite(residual_model)
+                & np.isfinite(model_young)
+                & np.isfinite(sigma)
+                & (sigma > 0.0))
+
+            weight = np.zeros(
+                (n_spat, L), dtype=np.float64)
+            weight[valid] = 1.0/sigma[valid]
+
+            residual = np.zeros(
+                (n_spat, L), dtype=np.float64)
+
+            residual[valid] = (
+                data[valid]-residual_model[valid])
+
+            Bw = B*weight[:, None, :]
+
+            B2 = np.transpose(
+                Bw, (0, 2, 1)).reshape(
+                    n_spat*L, n_var)
+
+            residual_w = residual*weight
+            young_w = model_young*weight
+
+            gram = B2.T@B2
+            residual_linear = B2.T@residual_w.ravel()
+            young_linear = B2.T@young_w.ravel()
+
+            tiles.append({
+                "s0": int(s0),
+                "s1": int(s1),
+                "model_full": model_full,
+                "model_young": model_young,
+                "gram": gram,
+                "residual_linear": residual_linear,
+                "young_linear": young_linear,
+            })
+
+            del B, Bw, B2
+            del residual, residual_w, young_w
+
+    return {"tiles": tiles}
+
+
+def diagnose_young_necessity(h5_path: str,
+    min_age_fraction: float = 1e-4,
+    min_old_fraction: float = 1e-6,
+    spatial_mask=None, s_tile: int = 128,
+    processes: int = 6, save: str | None = None,
+    show: bool = True) -> dict:
+    """
+    Test the necessity and spatial distribution of a young SSP population.
+
+    The diagnostic identifies a separated young population from the largest
+    empty gap in the occupied age distribution. It reports the physical and
+    tied dynamical components carrying that population, maps its observed
+    contribution, and determines how much fit quality is lost when its mass is
+    optimally redistributed among occupied old SSPs.
+
+    If a valid ``/ModelCube`` exists it is reused directly. Otherwise the full
+    fitted model is reconstructed during the same parallel HyperCube pass used
+    to construct the young model and local replacement normal equations.
+
+    The only subsequent HyperCube pass is sparse: it reads only coefficients
+    changed by the optimized old-only replacement.
+
+    Files containing ``/ErrorCube`` use inverse-variance weighting. Files
+    without it use the unweighted least-squares metric.
+
+    Parameters
+    ----------
+    h5_path : str
+        CubeFit HDF5 file.
+    min_age_fraction : float, optional
+        Minimum global age fraction defining an occupied age. Default is
+        ``1e-4``.
+    min_old_fraction : float, optional
+        Minimum global SSP fraction for an old replacement SSP. Default is
+        ``1e-6``.
+    spatial_mask : array-like or dict, optional
+        Runtime spatial mask. A dictionary may contain ``exclude_radius`` and
+        optional ``centre``.
+    s_tile : int, optional
+        Spatial tile size. Default is 128.
+    processes : int, optional
+        Number of parallel HyperCube readers. Default is 6.
+    save : str, optional
+        Base figure filename.
+    show : bool, optional
+        Display figures. Default is True.
+
+    Returns
+    -------
+    result : dict
+        Population definitions, component diagnostics, old-only solution,
+        spatial maps, delta-chi-square arrays, and concentration statistics.
+
+    Raises
+    ------
+    RuntimeError
+        If required data are absent or the local replacement fails.
+    ValueError
+        If dimensions or parameters are inconsistent.
+
+    Examples
+    --------
+    >>> out = diagnose_young_necessity(
+    ...     "hypercube_20_00.h5",
+    ...     spatial_mask={"exclude_radius": 1.0},
+    ...     processes=6,
+    ...     save="young_necessity_C20.png")
+    """
+    min_age_fraction = float(min_age_fraction)
+    min_old_fraction = float(min_old_fraction)
+    s_tile = max(1, int(s_tile))
+    processes = max(1, int(processes))
+
+    required = (
+        "/DataCube", "/HyperCube/models", "/X_global",
+        "/SSPAges", "/SSPMetals", "/SSPAlphas", "/Templates")
+
+    with open_h5(h5_path, role="reader", swmr=True) as f:
+        missing = [key for key in required if key not in f]
+
+        if missing:
+            raise RuntimeError(
+                f"Missing required datasets: {missing}.")
+
+        H = f["/HyperCube/models"]
+        S, C, P, L = map(int, H.shape)
+
+        X = _row_or_vec_to_CP(
+            np.asarray(f["/X_global"][...], dtype=np.float64),
+            C, P)
+
+        ages = np.asarray(
+            f["/SSPAges"][...], dtype=np.float64).ravel()
+        metals = np.asarray(
+            f["/SSPMetals"][...], dtype=np.float64).ravel()
+        alphas = np.asarray(
+            f["/SSPAlphas"][...], dtype=np.float64).ravel()
+
+        pop_shape = tuple(np.asarray(
+            f["/Templates"].attrs["pop_shape"],
+            dtype=np.int64))
+
+        obs = (
+            np.asarray(f["/ObsPix"][...], dtype=np.float64).ravel()
+            if "/ObsPix" in f else
+            np.arange(L, dtype=np.float64))
+
+        fit_wave = (
+            np.asarray(f["/Mask"][...], dtype=bool).ravel()
+            if "/Mask" in f else
+            np.ones(L, dtype=bool))
+
+        xpix = (
+            np.asarray(f["/XPix"][...], dtype=np.float64).ravel()
+            if "/XPix" in f else None)
+        ypix = (
+            np.asarray(f["/YPix"][...], dtype=np.float64).ravel()
+            if "/YPix" in f else None)
+        binnum = (
+            np.asarray(f["/BinNum"][...], dtype=np.int64).ravel()
+            if "/BinNum" in f else None)
+
+        weighted = "/ErrorCube" in f
+
+        # Reuse ModelCube whenever it is dimensionally valid. This avoids
+        # reconstructing every active HyperCube column.
+        use_modelcube = (
+            "/ModelCube" in f
+            and f["/ModelCube"].shape == (S, L)
+            and np.issubdtype(
+                f["/ModelCube"].dtype, np.floating))
+
+    expected_shape = (
+        metals.size, ages.size, alphas.size)
+
+    if pop_shape != expected_shape:
+        raise ValueError(
+            f"pop_shape={pop_shape}; expected {expected_shape}.")
+
+    if isinstance(spatial_mask, dict):
+        if xpix is None or ypix is None or binnum is None:
+            raise RuntimeError(
+                "Radius masking requires /XPix, /YPix, and /BinNum.")
+
+        spatial_fit = cu.spatial_mask_from_radius(
+            xpix, ypix, binnum, S,
+            exclude_radius=spatial_mask["exclude_radius"],
+            centre=spatial_mask.get("centre", (0.0, 0.0)))
+    else:
+        spatial_fit, _ = cu.canonical_spatial_mask(
+            spatial_mask, S)
+
+    spatial_fit, _ = cu.canonical_spatial_mask(
+        spatial_fit, S)
+
+    pop_age = np.broadcast_to(
+        ages[None, :, None], pop_shape).ravel(order="C")
+    pop_metal = np.broadcast_to(
+        metals[:, None, None], pop_shape).ravel(order="C")
+    pop_alpha = np.broadcast_to(
+        alphas[None, None, :], pop_shape).ravel(order="C")
+
+    pop_mass = np.sum(X, axis=0)
+    total_mass = float(np.sum(pop_mass))
+    pop_fraction = pop_mass/total_mass
+
+    age_mass = np.asarray([
+        np.sum(pop_mass[pop_age == age])
+        for age in ages], dtype=np.float64)
+
+    age_fraction = age_mass/total_mass
+    occupied_age = age_fraction >= min_age_fraction
+    occupied_idx = np.flatnonzero(occupied_age)
+
+    gaps = []
+
+    for lo, hi in zip(occupied_idx[:-1], occupied_idx[1:]):
+        if hi-lo > 1:
+            gaps.append((
+                float(ages[hi]-ages[lo]), int(lo), int(hi)))
+
+    if not gaps:
+        raise RuntimeError(
+            "No empty SSP-age gap separates young and old populations.")
+
+    _, young_hi, old_lo = max(
+        gaps, key=lambda item: item[0])
+
+    age_split = 0.5*(ages[young_hi]+ages[old_lo])
+    young_pop = pop_age < age_split
+    old_pop = pop_age > age_split
+
+    young_mass_component = np.sum(
+        X[:, young_pop], axis=1)
+
+    component_mass = np.sum(X, axis=1)
+
+    young_fraction_component = np.divide(
+        young_mass_component, component_mass,
+        out=np.zeros(C, dtype=np.float64),
+        where=component_mass > 0.0)
+
+    young_components = np.flatnonzero(
+        young_mass_component > 0.0)
+
+    component_slot, groups = _infer_population_groups(X)
+    C_fit = len(groups)
+
+    X_fit = np.vstack([
+        X[members[0]] for members in groups])
+
+    affected_groups = np.unique(
+        component_slot[young_components])
+
+    old_candidates = np.flatnonzero(
+        old_pop & (pop_fraction >= min_old_fraction))
+
+    if old_candidates.size == 0:
+        raise RuntimeError(
+            "No occupied old SSPs satisfy min_old_fraction.")
+
+    n_old = int(old_candidates.size)
+    n_group = int(affected_groups.size)
+    n_var = n_old*n_group
+
+    young_mass_group = np.asarray([
+        np.sum(X_fit[int(gg), young_pop])
+        for gg in affected_groups], dtype=np.float64)
+
+    ranges = [
+        (s0, min(s0+s_tile, S))
+        for s0 in range(0, S, s_tile)]
+
+    n_workers = max(1, min(processes, len(ranges)))
+    batches = [[] for _ in range(n_workers)]
+
+    for ii, tile in enumerate(ranges):
+        batches[ii % n_workers].append(tile)
+
+    print()
+    print("Young-population necessity test")
+    print(f"likelihood       : "
+        f"{'ErrorCube-weighted' if weighted else 'unweighted'}")
+    print(f"ModelCube        : "
+        f"{'reused' if use_modelcube else 'reconstructed in main pass'}")
+    print(f"occupied ages    : {ages[occupied_age]}")
+    print(f"age split        : {age_split:.3f} Gyr")
+    print(f"young components : {young_components.size}/{C}")
+    print(f"affected groups  : {affected_groups.size}/{C_fit}")
+    print(f"old candidates   : {old_candidates.size}/{P}")
+    print(f"replacement vars : {n_var}")
+    print(f"workers          : {n_workers}")
+
+    worker_args = [
+        (
+            h5_path, batch, fit_wave, spatial_fit,
+            X, component_slot, affected_groups,
+            young_pop, old_candidates, not use_modelcube,
+        )
+        for batch in batches if batch]
+
+    model_full = np.zeros((S, L), dtype=np.float64)
+    model_young = np.zeros((S, L), dtype=np.float64)
+
+    G = np.zeros((n_var, n_var), dtype=np.float64)
+    residual_linear = np.zeros(n_var, dtype=np.float64)
+    young_linear = np.zeros(n_var, dtype=np.float64)
+
+    ctx = mp.get_context("spawn")
+
+    with ProcessPoolExecutor(
+        max_workers=n_workers, mp_context=ctx) as executor:
+
+        futures = [
+            executor.submit(_young_necessity_worker, *args)
+            for args in worker_args]
+
+        for future in tqdm(
+            as_completed(futures), total=len(futures),
+            desc="Young necessity"):
+
+            result = future.result()
+
+            for tile in result["tiles"]:
+                s0 = tile["s0"]
+                s1 = tile["s1"]
+
+                if not use_modelcube:
+                    model_full[s0:s1] = tile["model_full"]
+
+                model_young[s0:s1] = tile["model_young"]
+                G += tile["gram"]
+                residual_linear += tile["residual_linear"]
+                young_linear += tile["young_linear"]
+
+    if use_modelcube:
+        with open_h5(h5_path, role="reader", swmr=True) as f:
+            model_full[:] = np.asarray(
+                f["/ModelCube"][...], dtype=np.float64)
+
+    with open_h5(h5_path, role="reader", swmr=True) as f:
+        data = np.asarray(
+            f["/DataCube"][...], dtype=np.float64)
+
+        sigma = (
+            np.asarray(f["/ErrorCube"][...], dtype=np.float64)
+            if weighted else
+            np.ones_like(data, dtype=np.float64))
+
+    valid = (
+        spatial_fit[:, None]
+        & fit_wave[None, :]
+        & np.isfinite(data)
+        & np.isfinite(model_full)
+        & np.isfinite(sigma)
+        & (sigma > 0.0))
+
+    r_full = np.zeros_like(data)
+    r_full[valid] = (
+        data[valid]-model_full[valid])/sigma[valid]
+
+    model_zero = model_full-model_young
+
+    r_zero = np.zeros_like(data)
+    r_zero[valid] = (
+        data[valid]-model_zero[valid])/sigma[valid]
+
+    chi2_full = float(np.sum(r_full[valid]**2))
+    chi2_zero = float(np.sum(r_zero[valid]**2))
+    delta_chi2_zero = chi2_zero-chi2_full
+
+    # Exact local linear term after deleting the young model.
+    zero_linear = residual_linear+young_linear
+
+    q0 = np.zeros(n_var, dtype=np.float64)
+    constraints = []
+
+    for ii, gg in enumerate(affected_groups):
+        start = ii*n_old
+        stop = start+n_old
+        indices = np.arange(start, stop, dtype=np.int64)
+        target = young_mass_group[ii]
+
+        old_existing = X_fit[int(gg), old_candidates]
+        old_sum = float(np.sum(old_existing))
+
+        if old_sum > 0.0:
+            q0[start:stop] = target*old_existing/old_sum
+        else:
+            q0[start:stop] = target/n_old
+
+        constraints.append({
+            "type": "eq",
+            "fun": lambda q, idx=indices, target=target:
+                float(np.sum(q[idx])-target),
+        })
+
+    def objective(q):
+        return 0.5*float(q@(G@q))-float(zero_linear@q)
+
+    def gradient(q):
+        return G@q-zero_linear
+
+    opt = minimize(
+        objective, q0, jac=gradient, method="SLSQP",
+        bounds=[(0.0, None)]*n_var,
+        constraints=constraints,
+        options={"ftol": 1e-10, "maxiter": 2000, "disp": False})
+
+    if not opt.success:
+        raise RuntimeError(
+            f"Old-only replacement failed: {opt.message}")
+
+    q = np.maximum(
+        np.asarray(opt.x, dtype=np.float64), 0.0)
+
+    X_fit_old = X_fit.copy()
+
+    for gg in affected_groups:
+        X_fit_old[int(gg), young_pop] = 0.0
+
+    for ii, gg in enumerate(affected_groups):
+        start = ii*n_old
+        stop = start+n_old
+        X_fit_old[int(gg), old_candidates] += q[start:stop]
+
+    X_old = X_fit_old[component_slot]
+    delta_X = X_old-X
+
+    # --------------------------------------------------------------
+    # Sparse replacement pass: ONLY changed columns are read.
+    # --------------------------------------------------------------
+    delta_model = np.zeros((S, L), dtype=np.float64)
+
+    changed_c, changed_p = np.nonzero(delta_X != 0.0)
+    by_component = {}
+
+    for cc in np.unique(changed_c):
+        by_component[int(cc)] = np.asarray(
+            changed_p[changed_c == cc], dtype=np.int64)
+
+    with open_h5(h5_path, role="reader", swmr=True) as f:
+        H = f["/HyperCube/models"]
+
+        for s0 in tqdm(
+            range(0, S, s_tile), desc="Replacement delta"):
+
+            s1 = min(s0+s_tile, S)
+
+            for cc, pp in by_component.items():
+                breaks = np.flatnonzero(np.diff(pp) > 1)+1
+
+                for group in np.split(pp, breaks):
+                    p0 = int(group[0])
+                    p1 = int(group[-1])+1
+
+                    slab = np.asarray(
+                        H[s0:s1, cc, p0:p1, :],
+                        dtype=np.float32, order="C")
+
+                    delta_model[s0:s1] += np.tensordot(
+                        slab, delta_X[cc, p0:p1],
+                        axes=([1], [0]))
+
+                    del slab
+
+    model_old = model_full+delta_model
+
+    r_old = np.zeros_like(data)
+    r_old[valid] = (
+        data[valid]-model_old[valid])/sigma[valid]
+
+    chi2_old = float(np.sum(r_old[valid]**2))
+    delta_chi2_old = chi2_old-chi2_full
+
+    delta_chi2_pixel = np.zeros_like(data)
+
+    delta_chi2_pixel[valid] = (
+        r_old[valid]**2-r_full[valid]**2)
+
+    delta_chi2_lambda = np.sum(
+        delta_chi2_pixel, axis=0)
+
+    delta_chi2_aperture = np.sum(
+        delta_chi2_pixel, axis=1)
+
+    young_flux = np.sum(
+        np.where(
+            fit_wave[None, :],
+            np.maximum(model_young, 0.0), 0.0),
+        axis=1)
+
+    total_flux = np.sum(
+        np.where(
+            fit_wave[None, :],
+            np.maximum(model_full, 0.0), 0.0),
+        axis=1)
+
+    young_flux_fraction = np.divide(
+        young_flux, total_flux,
+        out=np.zeros(S, dtype=np.float64),
+        where=total_flux > 0.0)
+
+    print()
+    print("Young-population necessity result")
+    print(f"young mass fraction  : "
+        f"{np.sum(X[:, young_pop])/total_mass:.6%}")
+    print(f"zero-young Delta chi2: {delta_chi2_zero:.6e}")
+    print(f"old-only Delta chi2  : {delta_chi2_old:.6e}")
+    print(f"chi2 full            : {chi2_full:.6e}")
+    print(f"chi2 zero-young      : {chi2_zero:.6e}")
+    print(f"chi2 old-only        : {chi2_old:.6e}")
+
+    print()
+    print("Young physical components")
+    print(" comp group   young.mass young.frac  group members")
+    print("-"*64)
+
+    for cc in young_components:
+        gg = int(component_slot[cc])
+        members = ",".join(
+            str(int(v)+1) for v in groups[gg])
+
+        print(f"{cc+1:5d} {gg+1:5d} "
+            f"{young_mass_component[cc]:10.3e} "
+            f"{young_fraction_component[cc]:9.3%}  "
+            f"{members}")
+
+    # --------------------------------------------------------------
+    # Component plot.
+    # --------------------------------------------------------------
+    fig_components, ax = plt.subplots(
+        figsize=(max(9.0, 0.12*C), 4.8))
+
+    ax.bar(
+        np.arange(C)+1,
+        young_fraction_component,
+        width=0.85)
+
+    ax.set_xlabel("Physical dynamical component")
+    ax.set_ylabel("Young population fraction")
+    ax.set_title(
+        f"Young population by component "
+        f"(t < {age_split:.2f} Gyr)")
+    ax.set_ylim(bottom=0.0)
+
+    fig_components.tight_layout()
+
+    # --------------------------------------------------------------
+    # Spatial maps.
+    # --------------------------------------------------------------
+    fig_spatial, axes = plt.subplots(
+        1, 2, figsize=(10.5, 4.5))
+
+    if xpix is not None and ypix is not None and binnum is not None:
+        pixel_young = young_flux_fraction[binnum]
+        pixel_delta = delta_chi2_aperture[binnum]
+
+        im = axes[0].scatter(
+            xpix, ypix, c=pixel_young,
+            s=8, marker="s", linewidths=0.0)
+
+        fig_spatial.colorbar(
+            im, ax=axes[0],
+            label="Young model flux fraction")
+
+        vmax = np.nanpercentile(
+            np.abs(pixel_delta), 99.0)
+        vmax = max(float(vmax), 1e-12)
+
+        im = axes[1].scatter(
+            xpix, ypix, c=pixel_delta,
+            s=8, marker="s", linewidths=0.0,
+            cmap="coolwarm", vmin=-vmax, vmax=vmax)
+
+        fig_spatial.colorbar(
+            im, ax=axes[1],
+            label=r"$\Delta\chi^2$ per aperture")
+
+        for ax in axes:
+            ax.set_aspect("equal")
+            ax.set_xlabel("x")
+            ax.set_ylabel("y")
+
+    axes[0].set_title("Observed young contribution")
+    axes[1].set_title("Cost of old-only replacement")
+
+    fig_spatial.tight_layout()
+
+    # --------------------------------------------------------------
+    # Spectral evidence.
+    # --------------------------------------------------------------
+    fig_test, axes = plt.subplots(
+        2, 2, figsize=(11.0, 7.5))
+
+    axes[0, 0].plot(
+        obs[fit_wave],
+        delta_chi2_lambda[fit_wave],
+        lw=0.8)
+
+    axes[0, 0].axhline(
+        0.0, color="0.4", lw=0.7)
+
+    axes[0, 0].set_xlabel(r"$\log(\lambda)$")
+    axes[0, 0].set_ylabel(r"$\Delta\chi^2(\lambda)$")
+    axes[0, 0].set_title("Old-only penalty by wavelength")
+
+    positive = np.maximum(
+        delta_chi2_lambda[fit_wave], 0.0)
+
+    order = np.argsort(positive)[::-1]
+    cumulative = np.cumsum(positive[order])
+    total_positive = float(np.sum(positive))
+
+    if total_positive > 0.0:
+        cumulative /= total_positive
+
+        axes[0, 1].plot(
+            np.arange(1, cumulative.size+1),
+            cumulative, lw=0.9)
+
+        for yy in (0.5, 0.8, 0.9):
+            axes[0, 1].axhline(
+                yy, color="0.4", lw=0.7, linestyle=":")
+
+    axes[0, 1].set_xlabel("Wavelength pixels, ranked")
+    axes[0, 1].set_ylabel(
+        r"Cumulative positive $\Delta\chi^2$")
+    axes[0, 1].set_title(
+        "Concentration of spectral evidence")
+
+    axes[1, 0].hist(
+        delta_chi2_aperture[spatial_fit],
+        bins=40, histtype="step")
+
+    axes[1, 0].axvline(
+        0.0, color="0.4", lw=0.7)
+
+    axes[1, 0].set_xlabel(
+        r"$\Delta\chi^2$ per aperture")
+    axes[1, 0].set_ylabel("Apertures")
+
+    axes[1, 1].scatter(
+        young_flux_fraction[spatial_fit],
+        delta_chi2_aperture[spatial_fit],
+        s=10, alpha=0.5)
+
+    axes[1, 1].axhline(
+        0.0, color="0.4", lw=0.7)
+
+    axes[1, 1].set_xlabel(
+        "Young model flux fraction")
+    axes[1, 1].set_ylabel(
+        r"$\Delta\chi^2$ per aperture")
+
+    fig_test.tight_layout()
+
+    component_save = None
+    spatial_save = None
+    necessity_save = None
+
+    if save is not None:
+        base, ext = os.path.splitext(str(save))
+
+        if not ext:
+            ext = ".png"
+
+        component_save = base+"_components"+ext
+        spatial_save = base+"_spatial"+ext
+        necessity_save = base+"_necessity"+ext
+
+        fig_components.savefig(
+            component_save, dpi=300, bbox_inches="tight")
+        fig_spatial.savefig(
+            spatial_save, dpi=300, bbox_inches="tight")
+        fig_test.savefig(
+            necessity_save, dpi=300, bbox_inches="tight")
+
+    if show:
+        plt.show()
+    else:
+        plt.close(fig_components)
+        plt.close(fig_spatial)
+        plt.close(fig_test)
+
+    def n_for_fraction(frac):
+        if total_positive <= 0.0:
+            return 0
+
+        return int(np.searchsorted(
+            cumulative, frac, side="left")+1)
+
+    return {
+        "age_split": age_split,
+        "age_fraction": age_fraction,
+        "young_components": young_components,
+        "component_slot": component_slot,
+        "groups": groups,
+        "affected_groups": affected_groups,
+        "old_candidates": old_candidates,
+        "young_mass_component": young_mass_component,
+        "young_fraction_component": young_fraction_component,
+        "X": X,
+        "X_old": X_old,
+        "delta_X": delta_X,
+        "model_young": model_young,
+        "young_flux_fraction": young_flux_fraction,
+        "delta_chi2_zero": delta_chi2_zero,
+        "delta_chi2_old": delta_chi2_old,
+        "delta_chi2_lambda": delta_chi2_lambda,
+        "delta_chi2_aperture": delta_chi2_aperture,
+        "chi2_full": chi2_full,
+        "chi2_zero": chi2_zero,
+        "chi2_old": chi2_old,
+        "n_lambda_50": n_for_fraction(0.50),
+        "n_lambda_80": n_for_fraction(0.80),
+        "n_lambda_90": n_for_fraction(0.90),
+        "replacement_result": opt,
+        "used_modelcube": use_modelcube,
+        "weighted": weighted,
+        "component_figure": component_save,
+        "spatial_figure": spatial_save,
+        "necessity_figure": necessity_save,
+    }
 
 # ------------------------------------------------------------------------------

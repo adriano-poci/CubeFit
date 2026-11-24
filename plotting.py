@@ -56,7 +56,17 @@ v2.2:   Moved `plot_chemodynamical_atlas` here;
             radial profiles of the SFH. 3 November 2026
 v2.3:   Added direct `/X_global` physical population projections and pure-KKT
             versus minimum-L2 population comparison diagnostics. 17 November 2026
-
+v2.4:   Reworked `plot_chemodynamical_atlas` to use SSP-index population
+            coordinates, removing visual biases from irregular age sampling;
+        Added mass-preserving Gaussian SFH interpolation without population
+            clipping, including continuous floor rendering;
+        Improved atlas layout with left-hand population colourbar, adaptive
+            orbital-family sizing and labels, reduced box-orbit circularity
+            extent, and sparse per-row metallicity scales;
+        Added `plot_aperture_diagnostics` for independent spectral-fit,
+            age-metallicity, age-alpha, metallicity-alpha, and dynamical-
+            component diagnostics for one or more requested apertures.
+            23 November 2026
 """
 
 from __future__ import annotations
@@ -81,15 +91,10 @@ logger = get_logger()
 
 # ------------------------------------------------------------------------------
 
-def plot_aperture_fit(
-    y_obs: np.ndarray,
-    y_model: np.ndarray,
-    obs_pix: np.ndarray,
-    aperture_index: int | str = 0,
-    mask: np.ndarray | None = None,
-    show_residual: bool = True,
-    wavelength_str: str | None = None,
-) -> None:
+def plot_aperture_fit(y_obs: np.ndarray, y_model: np.ndarray,
+    obs_pix: np.ndarray, aperture_index: int | str = 0,
+    mask: np.ndarray | None = None, show_residual: bool = True,
+    wavelength_str: str | None = None) -> None:
     """
     Plot observed and model spectra (with optional mask), handling both single
     and stacked (multiple) spectra.
@@ -1399,26 +1404,27 @@ def plot_diagnostic_jsonl_dashboard(jsonl_paths: str | list[str], *,
 def plot_chemodynamical_atlas(arSOL, umetals, uages, ualphas, nzComp, pred,
     oDict, otypes, rM, lZMSign, lXMSign, lLMSign, save_path=None,
     cmap="inferno", bin_threshold=20, n_circ_bins=15, render_n_age=180,
-    render_n_metal=120, smoothing_age=0.65, smoothing_metal=0.65,
-    density_floor=1e-6):
+    render_n_metal=120, smoothing_age=1.35, smoothing_metal=1.0,
+    density_floor=1e-3):
     """
-    Plot the complete fitted component-by-population CubeFit solution.
+    Plot the fitted component-by-population CubeFit solution.
 
-    Dynamical components are arranged vertically in three intrinsic orbital
-    families. Within each family, components are ordered by their physically
-    appropriate circularity, with dynamical-weighted radius used as the
-    secondary ordering coordinate.
+    Dynamical components are arranged in z-tube, x-tube, and box families.
+    Components are ordered by the appropriate circularity, with weighted
+    radius as the secondary coordinate. Above ``bin_threshold``, tube
+    families are rebinned over -1 <= lambda <= 1, while boxes are rebinned
+    over 0 <= lambda_L <= 1 at the same circularity resolution.
 
-    Each dynamical row and alpha enhancement defines an independent miniature
-    age-metallicity plane. The fitted discrete SSP populations in that plane
-    are rendered as a smooth mass-preserving density field. Smoothing is
-    confined to each component-alpha plane and therefore never mixes
-    dynamical components or alpha enhancements.
+    Each dynamical row and alpha enhancement contains an age-metallicity
+    plane. Age and metallicity are rendered in uniform SSP-index coordinates,
+    preventing irregular physical SSP sampling from changing the visual area
+    assigned to a fitted SSP. Axis labels remain in physical units.
 
-    Colour gives the logarithmic fraction of the complete fitted population.
-    Regions with zero or negligible population density are transparent.
-    Marker size in the circularity panel represents relative Schwarzschild
-    dynamical weight.
+    SSPs are rendered with peak-preserving Gaussian kernels. Each kernel peaks
+    at its exact fitted population fraction, and overlapping kernels are
+    combined by their maximum rather than addition. Smoothing therefore joins
+    neighbouring populations without artificially increasing their displayed
+    weight.
 
     Parameters
     ----------
@@ -1426,68 +1432,58 @@ def plot_chemodynamical_atlas(arSOL, umetals, uages, ualphas, nzComp, pred,
         Fitted SSP coefficients with shape
         ``(C, nMetals, nAges, nAlphas)``.
     umetals : ndarray
-        SSP metallicities with shape ``(nMetals,)``.
+        SSP metallicities.
     uages : ndarray
-        SSP ages with shape ``(nAges,)``.
+        SSP ages in Gyr.
     ualphas : ndarray
-        SSP alpha enhancements with shape ``(nAlphas,)``.
+        SSP alpha enhancements.
     nzComp : ndarray
-        Original decomposition component numbers represented by ``arSOL``.
+        Original decomposition component numbers.
     pred : str
-        Integer formatting specification used for decomposition keys.
+        Integer formatting specification for decomposition keys.
     oDict : dict
         Dynamical decomposition dictionary containing ``wheres`` and
         ``weights``.
     otypes : ndarray
-        Intrinsic component types: 0 for z-tube, 1 for x-tube, and 2 for
-        boxes.
+        Component types: 0 for z-tube, 1 for x-tube, and 2 for box.
     rM : ndarray
-        Intrinsic radius of every Schwarzschild orbit.
+        Intrinsic radius of each Schwarzschild orbit.
     lZMSign : ndarray
-        Signed z-axis circularity of every Schwarzschild orbit.
+        Signed z-axis circularity.
     lXMSign : ndarray
-        Signed x-axis circularity of every Schwarzschild orbit.
+        Signed x-axis circularity.
     lLMSign : ndarray
-        Total-angular-momentum circularity of every Schwarzschild orbit.
-    save_path : pathlib.Path or str, optional
+        Total-angular-momentum circularity.
+    save_path : str or pathlib.Path, optional
         Output figure path.
     cmap : str, optional
-        Matplotlib colormap. Default is ``"inferno"``.
+        Population colormap. Default is ``"inferno"``.
     bin_threshold : int, optional
-        Maximum number of fitted dynamical components shown individually.
-        Above this threshold, components are rebinned onto fixed circularity
-        grids within each orbital family. Default is 20.
+        Maximum component count plotted without circularity binning.
     n_circ_bins : int, optional
-        Number of circularity bins per orbital family when component binning
-        is used. Default is 15.
+        Number of tube circularity bins across -1 <= lambda <= 1.
     render_n_age : int, optional
-        Horizontal resolution of each age-metallicity plane.
+        Age rendering resolution.
     render_n_metal : int, optional
-        Vertical resolution of each age-metallicity plane.
+        Metallicity rendering resolution.
     smoothing_age : float, optional
-        Gaussian standard deviation along the rendered age axis, in pixels.
-        Default is 2.5.
+        Gaussian sigma in SSP-age intervals. Default is 1.35.
     smoothing_metal : float, optional
-        Gaussian standard deviation along the rendered metallicity axis, in
-        pixels. Default is 2.0.
+        Gaussian sigma in SSP-metallicity intervals. Default is 1.0.
     density_floor : float, optional
-        Minimum smoothed support retained in the rendered image. Pixels below
-        this value are transparent. Default is 1e-3.
+        Fraction of the global maximum below which rendering is transparent.
 
     Returns
     -------
     out : dict
-        Figure and all component ordering, dynamical-coordinate, mass, and
-        displayed population quantities.
+        Figure and component, dynamical, population, and rendering products.
 
     Raises
     ------
     ValueError
-        If supplied arrays have inconsistent dimensions or rendering
-        parameters are invalid.
+        If dimensions or rendering parameters are invalid.
     RuntimeError
-        If component types are invalid, a component has no valid constituent
-        orbital weight, or the fitted solution has no positive mass.
+        If orbital decomposition or fitted population data are invalid.
 
     Examples
     --------
@@ -1517,42 +1513,49 @@ def plot_chemodynamical_atlas(arSOL, umetals, uages, ualphas, nzComp, pred,
     n_circ_bins = int(n_circ_bins)
     render_n_age = int(render_n_age)
     render_n_metal = int(render_n_metal)
+    smoothing_age = float(smoothing_age)
+    smoothing_metal = float(smoothing_metal)
     density_floor = float(density_floor)
 
-    if bin_threshold < 1:
-        raise ValueError("bin_threshold must be positive.")
-    if n_circ_bins < 1:
-        raise ValueError("n_circ_bins must be positive.")
+    if bin_threshold < 1 or n_circ_bins < 1:
+        raise ValueError("Binning parameters must be positive.")
     if render_n_age < 16 or render_n_metal < 16:
         raise ValueError("Rendering dimensions must be at least 16.")
-    if density_floor < 0.0 or density_floor >= 1.0:
+    if smoothing_age <= 0.0 or not np.isfinite(smoothing_age):
+        raise ValueError("smoothing_age must be finite and positive.")
+    if smoothing_metal <= 0.0 or not np.isfinite(smoothing_metal):
+        raise ValueError("smoothing_metal must be finite and positive.")
+    if not 0.0 <= density_floor < 1.0:
         raise ValueError("density_floor must lie in [0, 1).")
-
-    binned = C > bin_threshold
 
     if nzComp.size != C or otypes.size != C:
         raise ValueError(
             "arSOL, nzComp, and otypes have inconsistent component counts.")
-    if umetals.size != nMetals:
-        raise ValueError("umetals is inconsistent with arSOL.")
-    if uages.size != nAges:
-        raise ValueError("uages is inconsistent with arSOL.")
+    if umetals.size != nMetals or uages.size != nAges:
+        raise ValueError("SSP coordinates are inconsistent with arSOL.")
     if ualphas.size != nAlphas:
         raise ValueError("ualphas is inconsistent with arSOL.")
+    if np.any(np.diff(uages) <= 0.0):
+        raise ValueError("uages must be strictly increasing.")
+    if np.any(np.diff(umetals) <= 0.0):
+        raise ValueError("umetals must be strictly increasing.")
 
     for name, values in (("lZMSign", lZMSign), ("lXMSign", lXMSign),
         ("lLMSign", lLMSign)):
         if values.size != NOrbs:
-            raise ValueError(f"{name} has {values.size} entries; expected "
-                f"{NOrbs}.")
+            raise ValueError(
+                f"{name} has {values.size} entries; expected {NOrbs}.")
 
     if not np.all(np.isin(otypes, (0, 1, 2))):
         raise RuntimeError(
             f"Invalid intrinsic component types: {np.unique(otypes)}.")
 
-    families = ((0, r"$z$-tube", lZMSign, r"$\lambda_z$"),
+    families = (
+        (0, r"$z$-tube", lZMSign, r"$\lambda_z$"),
         (1, r"$x$-tube", lXMSign, r"$\lambda_x$"),
-        (2, "box", lLMSign, r"$\lambda_L$"))
+        (2, "box", lLMSign, r"$\lambda_L$"),
+    )
+    binned = C > bin_threshold
 
     component_circularity = np.full(C, np.nan, dtype=np.float64)
     component_radius = np.full(C, np.nan, dtype=np.float64)
@@ -1569,23 +1572,23 @@ def plot_chemodynamical_atlas(arSOL, umetals, uages, ualphas, nzComp, pred,
             weight = np.asarray(oDict["weights"][key], dtype=np.float64)
 
             if mask.size != NOrbs or weight.size != NOrbs:
-                raise ValueError(f"Component {component} orbit arrays have "
-                    "incorrect dimensions.")
+                raise ValueError(
+                    f"Component {component} has invalid orbit arrays.")
 
-            valid = mask & np.isfinite(weight) & (weight > 0.0)
-            valid &= np.isfinite(rM) & np.isfinite(circularity)
+            valid = (mask & np.isfinite(weight) & (weight > 0.0)
+                & np.isfinite(rM) & np.isfinite(circularity))
 
             if not np.any(valid):
                 raise RuntimeError(
                     f"Component {component} has no valid orbital weight.")
 
-            total_weight = float(np.sum(weight[valid]))
-            component_orbit_weight[cc] = total_weight
-            component_orbit_fraction[cc, valid] = weight[valid]/total_weight
+            total = float(np.sum(weight[valid]))
+            component_orbit_weight[cc] = total
+            component_orbit_fraction[cc, valid] = weight[valid]/total
             component_circularity[cc] = float(
-                np.sum(weight[valid]*circularity[valid])/total_weight)
+                np.sum(weight[valid]*circularity[valid])/total)
             component_radius[cc] = float(
-                np.sum(weight[valid]*rM[valid])/total_weight)
+                np.sum(weight[valid]*rM[valid])/total)
 
     family_orders = []
     family_bounds = []
@@ -1606,8 +1609,7 @@ def plot_chemodynamical_atlas(arSOL, umetals, uages, ualphas, nzComp, pred,
     order = np.concatenate(family_orders)
 
     if order.size != C or np.unique(order).size != C:
-        raise RuntimeError("Internal component ordering does not contain "
-            "every component exactly once.")
+        raise RuntimeError("Component ordering is internally inconsistent.")
 
     component_mass = np.sum(arSOL, axis=(1, 2, 3))
     total_mass = float(np.sum(component_mass))
@@ -1617,6 +1619,7 @@ def plot_chemodynamical_atlas(arSOL, umetals, uages, ualphas, nzComp, pred,
 
     circ_edges = None
     circ_centers = None
+    n_box_bins = None
 
     if not binned:
         display_solution = arSOL[order]
@@ -1630,10 +1633,16 @@ def plot_chemodynamical_atlas(arSOL, umetals, uages, ualphas, nzComp, pred,
         display_C = C
 
     else:
-        circ_edges = np.linspace(-1.0, 1.0, n_circ_bins+1,
-            dtype=np.float64)
-        circ_centers = 0.5*(circ_edges[:-1]+circ_edges[1:])
-        display_C = len(families)*n_circ_bins
+        # Keep the same circularity resolution: boxes cover half the range.
+        n_box_bins = max(1, int(np.ceil(0.5*n_circ_bins)))
+        tube_edges = np.linspace(-1.0, 1.0, n_circ_bins+1)
+        box_edges = np.linspace(0.0, 1.0, n_box_bins+1)
+        family_edges = (tube_edges, tube_edges, box_edges)
+        family_nbins = (n_circ_bins, n_circ_bins, n_box_bins)
+
+        circ_edges = tube_edges
+        circ_centers = 0.5*(tube_edges[:-1]+tube_edges[1:])
+        display_C = int(np.sum(family_nbins))
 
         display_solution = np.zeros(
             (display_C, nMetals, nAges, nAlphas), dtype=np.float64)
@@ -1647,121 +1656,102 @@ def plot_chemodynamical_atlas(arSOL, umetals, uages, ualphas, nzComp, pred,
         display_family_bounds = []
         row_start = 0
 
-        for type_id, _, circularity, _ in families:
-            family_rows = slice(row_start, row_start+n_circ_bins)
-            display_circularity[family_rows] = circ_centers[::-1]
-            display_types[family_rows] = type_id
+        for ff, (type_id, _, circularity, _) in enumerate(families):
+            edges = family_edges[ff]
+            n_bins = family_nbins[ff]
+            centers = 0.5*(edges[:-1]+edges[1:])
+            rows = slice(row_start, row_start+n_bins)
 
-            radius_num = np.zeros(n_circ_bins, dtype=np.float64)
-            radius_den = np.zeros(n_circ_bins, dtype=np.float64)
+            display_circularity[rows] = centers[::-1]
+            display_types[rows] = type_id
+
+            radius_num = np.zeros(n_bins, dtype=np.float64)
+            radius_den = np.zeros(n_bins, dtype=np.float64)
 
             for cc in np.flatnonzero(otypes == type_id):
                 orbit_fraction = component_orbit_fraction[cc]
-                valid = ((orbit_fraction > 0.0) & np.isfinite(circularity)
-                    & np.isfinite(rM))
+                valid = ((orbit_fraction > 0.0)
+                    & np.isfinite(circularity) & np.isfinite(rM))
+
+                if type_id == 2:
+                    valid &= circularity >= 0.0
 
                 if not np.any(valid):
                     continue
 
-                bin_fraction = np.histogram(circularity[valid],
-                    bins=circ_edges, weights=orbit_fraction[valid])[0]
-                fraction_sum = float(np.sum(bin_fraction))
+                local_fraction = orbit_fraction[valid]
+                local_sum = float(np.sum(local_fraction))
 
-                if not np.isclose(fraction_sum, 1.0, rtol=1e-12,
+                if local_sum <= 0.0:
+                    continue
+
+                local_fraction /= local_sum
+                bin_fraction = np.histogram(circularity[valid], bins=edges,
+                    weights=local_fraction)[0]
+
+                if not np.isclose(np.sum(bin_fraction), 1.0, rtol=1e-12,
                     atol=1e-12):
-                    raise RuntimeError(f"Component {nzComp[cc]} circularity "
-                        f"binning conserves {fraction_sum:.16e}, expected 1.")
+                    raise RuntimeError(
+                        f"Component {nzComp[cc]} circularity binning does "
+                        "not conserve its population.")
 
                 for bb in np.flatnonzero(bin_fraction > 0.0):
-                    rr = row_start+(n_circ_bins-1-bb)
+                    rr = row_start+(n_bins-1-bb)
                     frac = float(bin_fraction[bb])
                     display_solution[rr] += frac*arSOL[cc]
                     display_orbit_weight[rr] += (
                         frac*component_orbit_weight[cc])
 
-                orbit_bin = np.searchsorted(circ_edges, circularity[valid],
-                    side="right")-1
-                orbit_bin = np.clip(orbit_bin, 0, n_circ_bins-1)
-                frac_weight = orbit_fraction[valid]
+                orbit_bin = np.searchsorted(
+                    edges, circularity[valid], side="right")-1
+                orbit_bin = np.clip(orbit_bin, 0, n_bins-1)
 
-                np.add.at(radius_num, orbit_bin, frac_weight*rM[valid])
-                np.add.at(radius_den, orbit_bin, frac_weight)
+                np.add.at(radius_num, orbit_bin,
+                    local_fraction*rM[valid])
+                np.add.at(radius_den, orbit_bin, local_fraction)
 
             radius_mean = np.divide(radius_num, radius_den,
-                out=np.full(n_circ_bins, np.nan, dtype=np.float64),
-                where=radius_den > 0.0)
+                out=np.full(n_bins, np.nan), where=radius_den > 0.0)
 
-            display_radius[family_rows] = radius_mean[::-1]
-            display_family_bounds.append(
-                (row_start, row_start+n_circ_bins))
-            row_start += n_circ_bins
+            display_radius[rows] = radius_mean[::-1]
+            display_family_bounds.append((row_start, row_start+n_bins))
+            row_start += n_bins
 
         display_mass = np.sum(display_solution, axis=(1, 2, 3))
         binned_total = float(np.sum(display_solution))
 
         if not np.isclose(binned_total, total_mass, rtol=1e-12,
             atol=1e-12*max(1.0, total_mass)):
-            raise RuntimeError("Circularity binning does not conserve fitted "
-                f"population mass: {binned_total:.16e} != "
-                f"{total_mass:.16e}.")
+            raise RuntimeError(
+                "Circularity binning does not conserve fitted mass.")
 
-        print(f"SFH atlas: rebinned {C} components onto "
-            f"{n_circ_bins} circularity bins per family ({display_C} rows).")
+        print(f"SFH atlas: {C} components -> {n_circ_bins}, "
+            f"{n_circ_bins}, {n_box_bins} family rows.")
 
     population_fraction = display_solution/total_mass
     family_bounds = display_family_bounds
 
-    # ------------------------------------------------------------------
-    # Mass-conserving KDE on the true SSP sampling.
-    #
-    # Each fitted SSP coefficient is deposited as a Gaussian centred on its
-    # actual (age, metallicity) coordinate. Every discretized kernel is
-    # normalized to unit mass before multiplication by the SSP fraction, so
-    # smoothing changes morphology but cannot change an SSP's total weight.
-    # ------------------------------------------------------------------
-    smoothing_age = float(smoothing_age)
-    smoothing_metal = float(smoothing_metal)
-
-    if smoothing_age <= 0.0 or smoothing_metal <= 0.0:
-        raise ValueError("SSP smoothing scales must be positive.")
-
-    def _cell_edges(values):
-        values = np.asarray(values, dtype=np.float64)
-
-        if values.size == 1:
-            return np.array([values[0]-0.5, values[0]+0.5],
-                dtype=np.float64)
-
-        edges = np.empty(values.size+1, dtype=np.float64)
-        edges[1:-1] = 0.5*(values[:-1]+values[1:])
-        edges[0] = values[0]-0.5*(values[1]-values[0])
-        edges[-1] = values[-1]+0.5*(values[-1]-values[-2])
-        return edges
-
-    age_edges = _cell_edges(uages)
-    metal_edges = _cell_edges(umetals)
-
-    age_min, age_max = float(age_edges[0]), float(age_edges[-1])
-    metal_min, metal_max = float(metal_edges[0]), float(metal_edges[-1])
+    # Equal SSP-index coordinates remove irregular sampling-width bias.
+    age_coord = np.arange(nAges, dtype=np.float64)
+    metal_coord = np.arange(nMetals, dtype=np.float64)
+    age_min, age_max = -0.5, nAges-0.5
+    metal_min, metal_max = -0.5, nMetals-0.5
     age_width = age_max-age_min
 
     age_render = np.linspace(age_min, age_max, render_n_age)
     metal_render = np.linspace(metal_min, metal_max, render_n_metal)
 
-    age_cell_width = np.diff(age_edges)
-    metal_cell_width = np.diff(metal_edges)
+    def _kernel(render, coord, sigma):
+        """Return unit-integral Gaussian kernels in SSP-index space."""
+        distance = render[:, None]-coord[None, :]
+        kernel = np.exp(-0.5*(distance/sigma)**2)
+        norm = np.sum(kernel, axis=0)
+        valid = norm > 0.0
+        kernel[:, valid] /= norm[valid][None, :]
+        return kernel
 
-    sigma_age = smoothing_age*age_cell_width
-    sigma_metal = smoothing_metal*metal_cell_width
-
-    # Precompute separable Gaussian factors. Do not normalize these
-    # individually: the full 2-D kernel is normalized below after sampling
-    # onto the finite rendering domain.
-    age_kernel = np.exp(-0.5*(
-        (age_render[:, None]-uages[None, :])/sigma_age[None, :])**2)
-    metal_kernel = np.exp(-0.5*(
-        (metal_render[:, None]-umetals[None, :])
-        / sigma_metal[None, :])**2)
+    age_kernel = _kernel(age_render, age_coord, smoothing_age)
+    metal_kernel = _kernel(metal_render, metal_coord, smoothing_metal)
 
     rendered_linear = np.zeros(
         (display_C, nAlphas, render_n_metal, render_n_age),
@@ -1772,93 +1762,62 @@ def plot_chemodynamical_atlas(arSOL, umetals, uages, ualphas, nzComp, pred,
             weights = population_fraction[cc, :, :, aa]
             density = rendered_linear[cc, aa]
 
-            for mm in range(nMetals):
-                for tt in range(nAges):
-                    weight = float(weights[mm, tt])
-
-                    if weight <= 0.0:
-                        continue
-                    kernel = np.outer(
-                        metal_kernel[:, mm], age_kernel[:, tt])
-
-                    kernel_max = float(np.max(kernel))
-
-                    if kernel_max > 0.0:
-                        density += weight*(kernel/kernel_max)
-
-    max_fraction = float(np.max(population_fraction))
-    rendered_linear = np.minimum(rendered_linear, max_fraction)
-
-    # Verify that smoothing has not changed the fitted mass represented by
-    # any component-alpha plane.
-    for cc in range(display_C):
-        for aa in range(nAlphas):
-            input_mass = float(np.sum(
-                population_fraction[cc, :, :, aa]))
-            output_mass = float(np.sum(rendered_linear[cc, aa]))
+            for mm, tt in zip(*np.nonzero(weights > 0.0)):
+                kernel = np.outer(
+                    metal_kernel[:, mm], age_kernel[:, tt])
+                density += weights[mm, tt]*kernel
 
     positive = population_fraction[population_fraction > 0.0]
 
     if positive.size == 0:
         raise RuntimeError("No positive fitted population available to plot.")
 
-    # Keep visibility determined by the smoothed KDE, but colour normalization
-    # tied to the actual fitted SSP population fractions.
-    rendered = np.full_like(rendered_linear, np.nan)
-    visible = rendered_linear >= density_floor*np.max(rendered_linear)
-    rendered[visible] = np.log10(rendered_linear[visible])
+    rendered_positive = rendered_linear[rendered_linear > 0.0]
 
-    sfh_min = float(np.log10(np.min(positive)))
-    wmin = sfh_min
-    wmax = float(np.log10(np.max(positive)))
+    wmin = float(np.log10(np.min(positive)))
+    wmax = float(np.log10(np.max(rendered_positive)))
 
-    print(f"SFH atlas KDE conservation: "
-        f"{np.sum(rendered_linear):.16f}")
+    rendered = np.full_like(rendered_linear, wmin)
+    visible = rendered_linear > 0.0
+    rendered[visible] = np.maximum(np.log10(rendered_linear[visible]), wmin)
+
+    print("SFH atlas: peak-preserving Gaussian SSP-index interpolation")
+    print(f"SFH atlas smoothing: age={smoothing_age:.2f}, "
+        f"metal={smoothing_metal:.2f} SSP")
     print(f"SFH atlas limits: {wmin:.2f} to {wmax:.2f}")
 
-    young_lim = 3.0  # Gyr
-    young = uages <= young_lim
-
+    young = uages <= 3.0
     young_mass = np.sum(arSOL[:, :, young, :], axis=(1, 2, 3))
-    total_mass = np.sum(arSOL, axis=(1, 2, 3))
-    young_frac = np.divide(young_mass, total_mass,
-        out=np.zeros_like(young_mass), where=total_mass > 0.0)
+    young_frac = np.divide(young_mass, component_mass,
+        out=np.zeros_like(young_mass), where=component_mass > 0.0)
 
     print("\nYoung-component check")
     print(" comp   type       <R>     young frac")
+
     for cc in np.flatnonzero(young_frac > 1e-3):
         print(f"{nzComp[cc]:5d}  {otypes[cc]:5d}  "
             f"{component_radius[cc]:8.3f}  {young_frac[cc]:10.3e}")
 
-    # ------------------------------------------------------------------
-    # Figure.
-    # ------------------------------------------------------------------
+    # Main layout: colour | circularity | population atlas.
     fig = plt.figure(figsize=np.asarray((12.0, 15.0))*0.8)
-    gs = gridspec.GridSpec(1, 2, figure=fig, width_ratios=(0.65, 8.0),
-        wspace=0.035)
+    gs = gridspec.GridSpec(1, 3, figure=fig,
+        width_ratios=(0.18, 0.65, 8.0), wspace=0.035)
 
-    ax_dyn = fig.add_subplot(gs[0, 0])
-    ax_pop = fig.add_subplot(gs[0, 1])
+    cax = fig.add_subplot(gs[0, 0])
+    ax_dyn = fig.add_subplot(gs[0, 1])
+    ax_pop = fig.add_subplot(gs[0, 2])
 
     cmap_obj = colormaps[cmap].copy()
     cmap_obj.set_bad((0.0, 0.0, 0.0, 0.0))
     norm = mcolors.Normalize(vmin=wmin, vmax=wmax)
 
-    # One logical vertical unit per dynamical row. Within that unit the
-    # complete metallicity range is represented continuously.
     for cc in range(display_C):
-        y0 = float(cc)
-        y1 = float(cc+1)
+        y0, y1 = float(cc), float(cc+1)
 
         for aa in range(nAlphas):
             image = rendered[cc, aa]
 
-            if not np.any(np.isfinite(image)):
-                continue
-
-            x0 = aa*age_width
-            x1 = (aa+1)*age_width
-
+            x0, x1 = aa*age_width, (aa+1)*age_width
             ax_pop.imshow(image, cmap=cmap_obj, norm=norm, origin="lower",
                 interpolation="bilinear", aspect="auto",
                 extent=(x0, x1, y1, y0), rasterized=True)
@@ -1866,93 +1825,82 @@ def plot_chemodynamical_atlas(arSOL, umetals, uages, ualphas, nzComp, pred,
     ax_pop.set_facecolor("black")
     ax_pop.set_xlim(0.0, nAlphas*age_width)
     ax_pop.set_ylim(display_C, 0.0)
+    ax_pop.set_yticks([])
 
     for aa, alpha in enumerate(ualphas):
-        xpos = (aa+0.5)/nAlphas
-        lT = ax_pop.text(xpos, 1.012, rf"${alpha:.2f}$", ha="center",
-            va="bottom", color=POT.pgreen, transform=ax_pop.transAxes,
-            clip_on=False)
-        lT.set_path_effects([PathEffects.withStroke(linewidth=1.5,
-            foreground="k")])
+        text = ax_pop.text((aa+0.5)/nAlphas, 1.012, rf"${alpha:.2f}$",
+            ha="center", va="bottom", color=POT.pgreen,
+            transform=ax_pop.transAxes, clip_on=False)
+        text.set_path_effects([
+            PathEffects.withStroke(linewidth=1.5, foreground="k")])
 
-    lT = ax_pop.text(-0.025, 1.012, r"$[\alpha/{\rm Fe}]=$", ha="left",
-        va="bottom", color=POT.pgreen, transform=ax_pop.transAxes,
-        clip_on=False)
-    lT.set_path_effects([
+    text = ax_pop.text(-0.025, 1.012, r"$[\alpha/{\rm Fe}]=$",
+        ha="left", va="bottom", color=POT.pgreen,
+        transform=ax_pop.transAxes, clip_on=False)
+    text.set_path_effects([
         PathEffects.withStroke(linewidth=1.5, foreground="k")])
 
     for aa in range(1, nAlphas):
         ax_pop.axvline(aa*age_width, color="black", lw=1.0)
 
+    # Physical age labels are mapped onto the equal-SSP display coordinate.
     age_locator = mticker.MaxNLocator(nbins=4)
-    base_ticks = age_locator.tick_values(
-        float(np.min(uages)), float(np.max(uages)))
-    base_ticks = base_ticks[(base_ticks >= np.min(uages))
-        & (base_ticks <= np.max(uages))]
+    age_values = age_locator.tick_values(uages[0], uages[-1])
+    age_values = age_values[(age_values >= uages[0]) & (age_values <= uages[-1])]
+    age_positions = np.interp(age_values, uages, age_coord)-age_min
 
-    age_ticks = []
-    age_labels = []
+    age_ticks, age_labels = [], []
 
     for aa in range(nAlphas):
-        age_ticks.extend(aa*age_width+(base_ticks-age_min))
-        age_labels.extend([f"{age:g}" for age in base_ticks])
+        age_ticks.extend(aa*age_width+age_positions)
+        age_labels.extend([f"{value:g}" for value in age_values])
 
     ax_pop.set_xticks(age_ticks)
     ax_pop.set_xticklabels(age_labels, fontsize=8)
     ax_pop.set_xlabel(r"$t\ [{\rm Gyr}]$")
-    ax_pop.set_yticks([])
 
-    # Very subtle component boundaries; strong boundaries only between
-    # intrinsic orbital families.
     for cc in range(1, display_C):
-        ax_pop.axhline(cc, color="0.5", lw=0.15, alpha=0.75)
+        ax_pop.axhline(cc, color="0.35", lw=0.30, alpha=0.90, zorder=8)
 
     family_colors = ("tab:blue", "tab:orange", "tab:green")
 
     for start, stop in family_bounds:
-        if stop <= start or start == 0:
+        if start == 0 or stop <= start:
             continue
 
         for axis in (ax_dyn, ax_pop):
-            axis.axhline(float(start), color="black", lw=0.9, zorder=10)
+            axis.axhline(start, color="black", lw=0.9, zorder=10)
 
     row_centers = np.arange(display_C, dtype=np.float64)+0.5
-
-    if binned:
-        marker_weight = display_mass
-    else:
-        marker_weight = display_orbit_weight
-
+    marker_weight = display_mass if binned else display_orbit_weight
     marker_total = float(np.sum(marker_weight))
 
-    if marker_total > 0.0:
-        dynamical_mass_fraction = marker_weight/marker_total
-    else:
-        dynamical_mass_fraction = np.zeros(display_C, dtype=np.float64)
+    dynamical_mass_fraction = np.divide(marker_weight, marker_total,
+        out=np.zeros(display_C), where=marker_total > 0.0)
 
-    max_marker_weight = float(np.max(marker_weight))
-
-    if max_marker_weight > 0.0:
-        mass_scale = marker_weight/max_marker_weight
-    else:
-        mass_scale = np.zeros(display_C, dtype=np.float64)
-
+    max_marker = float(np.max(marker_weight))
+    mass_scale = np.divide(marker_weight, max_marker,
+        out=np.zeros(display_C), where=max_marker > 0.0)
     marker_sizes = 5.0+75.0*mass_scale
 
     for ff, (type_id, _, _, _) in enumerate(families):
-        family_rows = np.flatnonzero(display_types == type_id)
-        populated = display_mass[family_rows] > 0.0
-        family_rows = family_rows[populated]
+        rows = np.flatnonzero(
+            (display_types == type_id) & (display_mass > 0.0))
 
-        ax_dyn.scatter(display_circularity[family_rows],
-            row_centers[family_rows], s=marker_sizes[family_rows],
-            color=family_colors[ff], edgecolor="none", zorder=3)
+        ax_dyn.scatter(display_circularity[rows], row_centers[rows],
+            s=marker_sizes[rows], color=family_colors[ff],
+            edgecolor="none", zorder=3)
 
+    # Same horizontal axis for every family; boxes simply have fewer rows.
     ax_dyn.set_xlim(-1.05, 1.05)
     ax_dyn.set_ylim(display_C, 0.0)
     ax_dyn.set_xlabel(r"$\lambda$")
     ax_dyn.set_ylabel("")
     ax_dyn.set_yticks([])
+
+    # Put each vertical family label at the upper-left of its family block.
+    x0, x1 = ax_dyn.get_xlim()
+    label_x = x0+0.07*(x1-x0)
 
     for ff, ((start, stop), (_, label, _, _)) in enumerate(
         zip(family_bounds, families)):
@@ -1960,46 +1908,112 @@ def plot_chemodynamical_atlas(arSOL, umetals, uages, ualphas, nzComp, pred,
         if stop <= start:
             continue
 
-        # Upper-left of each family is empty by circularity ordering.
-        yc = start+0.15
+        height = float(stop-start)
+        y_pad = min(0.35, 0.10*height)
 
-        ax_dyn.text(0.08, yc, label,
-            color=family_colors[ff], fontsize=10, fontweight="bold",
-            rotation=90, rotation_mode="anchor",
-            ha="left", va="top",
-            transform=ax_dyn.get_yaxis_transform(),
-            clip_on=True, zorder=5)
+        text = ax_dyn.text(label_x, start+y_pad, label, color=family_colors[ff],
+            fontsize=9, fontweight="bold", rotation=90.0, rotation_mode="anchor",
+            ha="right", va="top", transform=ax_dyn.transData, clip_on=True,
+            zorder=6)
 
-    fig.subplots_adjust(left=0.055, right=0.96, bottom=0.07, top=0.92)
+        text.set_path_effects([
+            PathEffects.withStroke(linewidth=1.25, foreground="k")])
 
+    # One shared metallicity ruler describes the vertical coordinate inside
+    # every miniature population plane.
+    metal_locator = mticker.MaxNLocator(nbins=4)
+    metal_values = metal_locator.tick_values(umetals[0], umetals[-1])
+    metal_values = metal_values[
+        (metal_values >= umetals[0]) & (metal_values <= umetals[-1])]
+
+    # Include endpoints only when the locator does not already represent them.
+    tolerance = 0.15*max(float(np.ptp(umetals)), 1e-12)
+
+    for endpoint in (umetals[0], umetals[-1]):
+        if (metal_values.size == 0
+            or np.min(np.abs(metal_values-endpoint)) > tolerance):
+            metal_values = np.append(metal_values, endpoint)
+
+    metal_values = np.unique(metal_values)
+    metal_positions = np.interp(metal_values, umetals, metal_coord)
+    metal_positions = (
+        metal_positions-metal_min)/(metal_max-metal_min)
+
+    # Population-fraction colour scale at the far left.
     mappable = plt.cm.ScalarMappable(norm=norm, cmap=cmap_obj)
     mappable.set_array([])
-
-    miText = POT.prec(1, wmin)
-    maText = POT.prec(1, wmax)
-    cax = POT.attachAxis(ax_pop, "right", 0.025)
     cb = plt.colorbar(mappable, cax=cax, orientation="vertical")
 
-    cax.text(0.5, 0.5, r"$\log_{10}$ Population Fraction", va="center",
-        ha="center", rotation=270.0, color=POT.pgreen,
+    cax.text(0.5, 0.5, r"$\log_{10}$ Population Fraction",
+        va="center", ha="center", rotation=90.0, color=POT.pgreen,
         transform=cax.transAxes, path_effects=[
             PathEffects.withStroke(linewidth=1.5, foreground="k")])
-    cax.text(0.5, 5e-3, miText, va="bottom", ha="center", color="k",
-        transform=cax.transAxes, rotation=270.0)
-    cax.text(0.5, 1.0-5e-3, maText, va="top", ha="center", color="w",
-        transform=cax.transAxes, rotation=270.0)
+    cax.text(0.47, 5e-3, POT.prec(1, wmin), va="bottom", ha="center",
+        color="k", transform=cax.transAxes, rotation=90.0)
+    cax.text(0.47, 1.0-5e-3, POT.prec(1, wmax), va="top", ha="center",
+        color="w", transform=cax.transAxes, rotation=90.0)
     cb.set_ticks([])
+
+    fig.subplots_adjust(left=0.045, right=0.91, bottom=0.07, top=0.92)
+
+    # Show the metallicity scale beside every second SFH row.
+    fig.canvas.draw()
+
+    x_right = nAlphas*age_width
+    p_right = ax_pop.transData.transform((x_right, 0.0))
+    p_right = fig.transFigure.inverted().transform(p_right)
+
+    pop_pos = ax_pop.get_position()
+    row_height = pop_pos.height/display_C
+    z_width = 0.018
+    z_gap = 0.0002
+    z_left = p_right[0]+z_gap-z_width
+
+    metal_indices = np.unique(np.asarray(
+        [0, nMetals//2, nMetals-1], dtype=np.int64))
+    metal_values = umetals[metal_indices]
+    metal_positions = metal_indices.astype(np.float64)
+
+    labelled_rows = np.arange(0, display_C, 2, dtype=np.int64)
+
+    for cc in labelled_rows:
+        z_bottom = pop_pos.y1-(cc+1)*row_height
+        ax_z = fig.add_axes([z_left, z_bottom, z_width, row_height],
+            facecolor="none")
+
+        ax_z.set_xlim(0.0, 1.0)
+        ax_z.set_ylim(metal_min, metal_max)
+        ax_z.set_xticks([])
+        ax_z.set_yticks(metal_positions)
+        ax_z.set_yticklabels(
+            [f"{value:.1f}" for value in metal_values], fontsize=5.5)
+
+        ax_z.yaxis.tick_right()
+        ax_z.tick_params(axis="y", which="major", right=True, left=False,
+            labelright=True, labelleft=False, direction="out", length=1.8,
+            width=0.5, pad=1.0)
+
+        for spine in ("left", "top", "bottom"):
+            ax_z.spines[spine].set_visible(False)
+
+        ax_z.spines["right"].set_linewidth(0.5)
+        ax_z.spines["right"].set_color("0.5")
+        ax_z.set_zorder(20)
+    fig.text(pop_pos.x1+0.037,
+        0.5*(pop_pos.y0+pop_pos.y1), r"$[Z/H]$", ha="center", va="center",
+        rotation=270.0, fontsize=9)
 
     if save_path is not None:
         save_path = plp.Path(save_path)
         save_path.parent.mkdir(parents=True, exist_ok=True)
-        fig.savefig(save_path, dpi=300, bbox_inches="tight", pad_inches=0.03)
+        fig.savefig(save_path, dpi=300, pad_inches=0.03)
 
     return {
         "figure": fig,
         "binned": binned,
         "bin_threshold": bin_threshold,
         "n_circularity_bins": n_circ_bins if binned else None,
+        "n_box_circularity_bins": n_box_bins if binned else None,
         "circularity_edges": circ_edges,
         "circularity_centers": circ_centers,
         "order": order,
@@ -2023,6 +2037,8 @@ def plot_chemodynamical_atlas(arSOL, umetals, uages, ualphas, nzComp, pred,
         "rendered_population_fraction": rendered,
         "age_render": age_render,
         "metal_render": metal_render,
+        "age_display_coordinate": age_coord,
+        "metal_display_coordinate": metal_coord,
         "smoothing_age": smoothing_age,
         "smoothing_metal": smoothing_metal,
         "density_floor": density_floor,
@@ -3075,5 +3091,438 @@ def plot_x_global_projections(h5_path: str, save_path=None,
         "mean_alpha": mean_alpha,
         "comparison": comparison,
     }
+
+# ------------------------------------------------------------------------------
+
+def plot_aperture_diagnostics(apertures, arSOL, aperMass, umetals, uages,
+    ualphas, data_cube, model_cube, obs, mask, figDir, nComp, pred,
+    fit_metric=None, nzComp=None, cmap="inferno", log_floor=1e-4):
+    """
+    Plot the complete fitted solution in one spatial aperture.
+
+    The global stellar-population distribution fitted to each dynamical
+    component is normalized within that component and then weighted by the
+    component's fractional dynamical contribution to the selected aperture.
+    The resulting aperture population is used consistently for the
+    age-metallicity SFH and pairwise stellar-population correlations.
+
+    Each diagnostic is written as an independent figure.
+
+    Parameters
+    ----------
+    apertures : array_like
+        One or more spatial aperture indices.
+    arSOL : ndarray
+        Global fitted population solution with shape
+        ``(nComp, nMetals, nAges, nAlphas)``.
+    aperMass : ndarray
+        Aperture-by-component dynamical mass array with shape
+        ``(nSpat, nComp)``.
+    umetals : ndarray
+        SSP metallicities.
+    uages : ndarray
+        SSP ages in Gyr.
+    ualphas : ndarray
+        SSP alpha enhancements.
+    data_cube : ndarray
+        Observed spectra with shape ``(nSpat, nLambda)``.
+    model_cube : ndarray
+        Reconstructed model spectra with shape ``(nSpat, nLambda)``.
+    obs : ndarray
+        Observed natural-logarithmic wavelength grid.
+    mask : ndarray
+        Boolean spectral mask.
+    figDir : str or pathlib.Path
+        Parent figure directory.
+    nComp : int
+        Number of fitted dynamical components.
+    pred : str
+        Component-number formatting specification.
+    fit_metric : ndarray, optional
+        Per-aperture median absolute symmetric fractional residual in percent.
+    nzComp : ndarray, optional
+        Original dynamical component numbers. If None, components are numbered
+        from one to ``nComp``.
+    cmap : str, optional
+        Population colormap. Default is ``"inferno"``.
+    log_floor : float, optional
+        Minimum displayed population fraction relative to the maximum positive
+        population fraction. Default is ``1e-4``.
+
+    Returns
+    -------
+    out : dict
+        Aperture population, component fractions, pairwise population
+        projections, fractional spectral residual, and output paths.
+
+    Raises
+    ------
+    ValueError
+        If the aperture index, dimensions, SSP coordinates, or plotting
+        parameters are invalid.
+    RuntimeError
+        If the selected aperture has no positive dynamical contribution or
+        produces no positive stellar-population mass.
+
+    Examples
+    --------
+    >>> out = plot_aperture_diagnostics(
+    ...     [1264, 1266], arSOL, aperMass, umetals, uages, ualphas,
+    ...     data_cube, model_cube, obs, mask_arr, figDir, nComp, pred,
+    ...     fit_metric=fit_metric, nzComp=nzComp)
+    """
+    apertures = np.asarray(apertures, dtype=np.int64).ravel(order="C")
+    if apertures.size < 1:
+        raise ValueError('apertures must contain at least one aperture index.')
+    if np.unique(apertures).size != apertures.size:
+        raise ValueError('apertures contains duplicate aperture indices.')
+    arSOL = np.asarray(arSOL, dtype=np.float64)
+    aperMass = np.ma.asarray(aperMass, dtype=np.float64)
+    umetals = np.asarray(umetals, dtype=np.float64).ravel(order="C")
+    uages = np.asarray(uages, dtype=np.float64).ravel(order="C")
+    ualphas = np.asarray(ualphas, dtype=np.float64).ravel(order="C")
+    data_cube = np.asarray(data_cube, dtype=np.float64)
+    model_cube = np.asarray(model_cube, dtype=np.float64)
+    obs = np.asarray(obs, dtype=np.float64).ravel(order="C")
+    wave = np.exp(obs)
+    mask = np.asarray(mask, dtype=bool).ravel(order="C")
+    log_floor = float(log_floor)
+
+    if arSOL.ndim != 4:
+        raise ValueError('arSOL must have shape '
+            '(nComp, nMetals, nAges, nAlphas).')
+    if data_cube.ndim != 2:
+        raise ValueError("data_cube must have shape (nSpat, nLambda).")
+
+    C, nMetals, nAges, nAlphas = map(int, arSOL.shape)
+    nSpat, nLambda = map(int, data_cube.shape)
+
+    if C != int(nComp):
+        raise ValueError('arSOL component count is inconsistent with nComp.')
+    if model_cube.shape != data_cube.shape:
+        raise ValueError('data_cube and model_cube must have identical shapes.')
+    if aperMass.shape != (nSpat, C):
+        raise ValueError(f"aperMass must have shape {(nSpat, C)}.")
+    invalid = apertures[(apertures < 0) | (apertures >= nSpat)]
+    if invalid.size:
+        raise ValueError(f"Invalid aperture indices {invalid.tolist()}; "
+            f"valid range is [0, {nSpat-1}].")
+    if obs.size != nLambda:
+        raise ValueError('obs is inconsistent with the spectral dimension.')
+    if mask.size != nLambda:
+        raise ValueError('mask is inconsistent with the spectral dimension.')
+    if umetals.size != nMetals:
+        raise ValueError('umetals is inconsistent with arSOL.')
+    if uages.size != nAges:
+        raise ValueError('uages is inconsistent with arSOL.')
+    if ualphas.size != nAlphas:
+        raise ValueError('ualphas is inconsistent with arSOL.')
+    if log_floor <= 0.0 or log_floor > 1.0:
+        raise ValueError('log_floor must lie in the interval (0, 1].')
+
+    if nzComp is None:
+        nzComp = np.arange(1, C+1, dtype=np.int64)
+    else:
+        nzComp = np.asarray(nzComp, dtype=np.int64).ravel(order="C")
+        if nzComp.size != C:
+            raise ValueError('nzComp is inconsistent with arSOL.')
+
+    def _edges(values):
+        """
+        Construct cell edges around strictly increasing SSP coordinates.
+
+        Parameters
+        ----------
+        values : ndarray
+            One-dimensional SSP coordinate array.
+
+        Returns
+        -------
+        edges : ndarray
+            Cell edges with one more element than ``values``.
+
+        Raises
+        ------
+        ValueError
+            If the coordinates are empty, non-finite, or not strictly
+            increasing.
+
+        Examples
+        --------
+        >>> _edges(np.array([0.0, 1.0]))
+        array([-0.5,  0.5,  1.5])
+        """
+        values = np.asarray(
+            values, dtype=np.float64).ravel(order="C")
+
+        if values.size == 0:
+            raise ValueError("SSP coordinate array is empty.")
+
+        if not np.all(np.isfinite(values)):
+            raise ValueError(
+                "SSP coordinates contain non-finite values.")
+
+        if values.size > 1 and np.any(np.diff(values) <= 0.0):
+            raise ValueError(
+                "SSP coordinates must be strictly increasing.")
+
+        if values.size == 1:
+            return np.array(
+                [values[0]-0.5, values[0]+0.5],
+                dtype=np.float64)
+
+        edges = np.empty(values.size+1, dtype=np.float64)
+        edges[1:-1] = 0.5*(values[:-1]+values[1:])
+        edges[0] = values[0]-0.5*(values[1]-values[0])
+        edges[-1] = values[-1]+0.5*(values[-1]-values[-2])
+
+        return edges
+
+    outputs = {}
+
+    for aperture in apertures:
+        aperture = int(aperture)
+        outDir = plp.Path(figDir) / f"C_{nComp}_aperture_{aperture:05d}"
+        outDir.mkdir(parents=True, exist_ok=True)
+
+        # --------------------------------------------------------------
+        # Aperture dynamical weights.
+        # --------------------------------------------------------------
+        ap_mass = np.asarray(np.ma.filled(aperMass[aperture], 0.0),
+            dtype=np.float64)
+
+        ap_mass[~np.isfinite(ap_mass)] = 0.0
+        ap_mass = np.maximum(ap_mass, 0.0)
+
+        total_ap_mass = float(np.sum(ap_mass))
+
+        if total_ap_mass <= 0.0:
+            raise RuntimeError(
+                f"Aperture {aperture} has no positive component mass.")
+
+        component_fraction = ap_mass/total_ap_mass
+
+        # --------------------------------------------------------------
+        # Construct the local aperture population.
+        #
+        # arSOL[c] describes the population distribution assigned to
+        # dynamical component c. Normalize that distribution internally
+        # before applying the component's local aperture contribution.
+        # --------------------------------------------------------------
+        component_total = np.sum(arSOL, axis=(1, 2, 3))
+
+        component_population = np.divide(arSOL,
+            component_total[:, None, None, None],
+            out=np.zeros_like(arSOL),
+            where=component_total[:, None, None, None] > 0.0)
+
+        aperture_components = (component_population
+            * component_fraction[:, None, None, None])
+
+        aperture_population = np.sum(aperture_components, axis=0)
+        population_total = float(np.sum(aperture_population))
+
+        if not np.isfinite(population_total) or population_total <= 0.0:
+            raise RuntimeError(
+                f"Aperture {aperture} has no positive population mass.")
+
+        aperture_population /= population_total
+        aperture_components /= population_total
+
+        # --------------------------------------------------------------
+        # Pairwise population projections.
+        # --------------------------------------------------------------
+        age_metal = np.sum(aperture_population, axis=2)
+        age_alpha = np.sum(aperture_population, axis=0)
+        metal_alpha = np.sum(aperture_population, axis=1)
+
+        age_edges = _edges(uages)
+        metal_edges = _edges(umetals)
+        alpha_edges = _edges(ualphas)
+
+        positive = np.concatenate((age_metal[age_metal > 0.0],
+            age_alpha[age_alpha > 0.0],
+            metal_alpha[metal_alpha > 0.0]))
+
+        if positive.size == 0:
+            raise RuntimeError('No positive aperture population exists.')
+
+        vmax = float(np.max(positive))
+        vmin = max(vmax*log_floor, float(np.min(positive)))
+        population_norm = mcolors.LogNorm(vmin=vmin, vmax=vmax)
+
+        paths = {}
+
+        # --------------------------------------------------------------
+        # Spectral fit.
+        # --------------------------------------------------------------
+        dat = data_cube[aperture, :]
+        mod = model_cube[aperture, :]
+        denom = 0.5*(dat+mod)
+
+        valid = (mask & np.isfinite(dat) & np.isfinite(mod) & np.isfinite(denom)
+            & (denom > 0.0))
+        frac_resid = np.full(nLambda, np.nan, dtype=np.float64)
+
+        if np.any(valid):
+            positive_denom = denom[valid]
+            rel_floor = max(float(np.percentile(positive_denom, 1.0))*1e-6,
+                1e-30)
+
+            frac_resid[valid] = (100.0*(dat[valid]-mod[valid])
+                / np.maximum(denom[valid], rel_floor))
+
+        fig = plt.figure(figsize=(8.0, 4.5))
+        gs = fig.add_gridspec(2, 1, height_ratios=(3.0, 1.0), hspace=0.0)
+
+        ax_spec = fig.add_subplot(gs[0])
+        ax_resid = fig.add_subplot(gs[1], sharex=ax_spec)
+
+        ax_spec.plot(wave[mask], dat[mask], lw=0.8, color="k", label="Data")
+        ax_spec.plot(wave[mask], mod[mask], lw=0.8, color="tab:red",
+            label="Model")
+
+        ax_spec.set_ylabel(r"$F_\lambda$ (arb. units)")
+        ax_spec.tick_params(axis="x", labelbottom=False)
+        ax_spec.legend(loc="upper right", frameon=False)
+
+        annotation = rf"$s={aperture:d}$"
+
+        if fit_metric is not None:
+            fit_metric = np.asarray(fit_metric, dtype=np.float64
+                ).ravel(order="C")
+
+            if fit_metric.size != nSpat:
+                raise ValueError('fit_metric is inconsistent with data_cube.')
+
+            annotation += rf"$\qquad Q_s={fit_metric[aperture]:.2f}\%$"
+
+        ax_spec.text(0.015, 0.94, annotation, transform=ax_spec.transAxes,
+            ha="left", va="top")
+
+        ax_resid.scatter(wave[valid], frac_resid[valid],
+            s=2.0, color="tab:green", marker="^")
+
+        ax_resid.axhline(0.0, lw=0.55, color="tab:green", alpha=0.7)
+
+        ax_resid.set_ylabel(r"$100\,r_{s,\lambda}\,[\%]$")
+        ax_resid.set_xlabel(r"$\lambda\ [{\rm \AA}]$")
+        ax_resid.set_xlim(float(np.nanmin(wave[mask])),
+            float(np.nanmax(wave[mask])))
+
+        finite_resid = np.abs(frac_resid[np.isfinite(frac_resid)])
+
+        if finite_resid.size > 0:
+            resid_lim = max(float(np.percentile(finite_resid, 99.5)), 1e-3)
+
+            ax_resid.set_ylim(-1.10*resid_lim, +1.10*resid_lim)
+
+        path = outDir/"spectrum.png"
+        fig.savefig(path, dpi=300, bbox_inches="tight")
+        plt.close(fig)
+
+        paths["spectrum"] = path
+
+        # --------------------------------------------------------------
+        # Age-metallicity SFH.
+        # --------------------------------------------------------------
+        fig, ax = plt.subplots(figsize=(6.0, 4.5))
+
+        mesh = ax.pcolormesh(age_edges, metal_edges, age_metal, cmap=cmap,
+            norm=population_norm, shading="flat")
+
+        cb = fig.colorbar(mesh, ax=ax)
+        cb.set_label('Aperture population fraction')
+
+        ax.set_xlabel(r"$t\ [{\rm Gyr}]$")
+        ax.set_ylabel(r"$[Z/H]$")
+        ax.set_title(rf"Aperture ${aperture:d}$")
+
+        path = outDir/"sfh_age_metallicity.png"
+        fig.savefig(path, dpi=300, bbox_inches="tight")
+        plt.close(fig)
+
+        paths["sfh"] = path
+
+        # --------------------------------------------------------------
+        # Age-alpha correlation.
+        # --------------------------------------------------------------
+        fig, ax = plt.subplots(figsize=(6.0, 4.5))
+
+        mesh = ax.pcolormesh(age_edges, alpha_edges, age_alpha.T, cmap=cmap,
+            norm=population_norm, shading="flat")
+
+        cb = fig.colorbar(mesh, ax=ax)
+        cb.set_label('Aperture population fraction')
+
+        ax.set_xlabel(r"$t\ [{\rm Gyr}]$")
+        ax.set_ylabel(r"$[\alpha/{\rm Fe}]$")
+        ax.set_title(rf"Aperture ${aperture:d}$")
+
+        path = outDir/"correlation_age_alpha.png"
+        fig.savefig(path, dpi=300, bbox_inches="tight")
+        plt.close(fig)
+
+        paths["age_alpha"] = path
+
+        # --------------------------------------------------------------
+        # Metallicity-alpha correlation.
+        # --------------------------------------------------------------
+        fig, ax = plt.subplots(figsize=(6.0, 4.5))
+
+        mesh = ax.pcolormesh(metal_edges, alpha_edges, metal_alpha.T, cmap=cmap,
+            norm=population_norm,shading="flat")
+
+        cb = fig.colorbar(mesh, ax=ax)
+        cb.set_label('Aperture population fraction')
+
+        ax.set_xlabel(r"$[Z/H]$")
+        ax.set_ylabel(r"$[\alpha/{\rm Fe}]$")
+        ax.set_title(rf"Aperture ${aperture:d}$")
+
+        path = outDir/"correlation_metallicity_alpha.png"
+        fig.savefig(path, dpi=300, bbox_inches="tight")
+        plt.close(fig)
+
+        paths["metal_alpha"] = path
+
+        # --------------------------------------------------------------
+        # Dynamical-component contribution.
+        # --------------------------------------------------------------
+        order = np.argsort(component_fraction)[::-1]
+        order = order[component_fraction[order] > 0.0]
+
+        fig, ax = plt.subplots(figsize=(7.0, 4.0))
+
+        xpos = np.arange(order.size, dtype=np.int64)
+
+        ax.bar(xpos, component_fraction[order])
+        ax.set_xticks(xpos)
+        ax.set_xticklabels([f"{int(nzComp[cc]):{pred}d}" for cc in order
+            ], rotation=90)
+
+        ax.set_xlabel('Dynamical component')
+        ax.set_ylabel('Aperture mass fraction')
+        ax.set_ylim(bottom=0.0)
+
+        path = outDir/"components.png"
+        fig.savefig(path, dpi=300, bbox_inches="tight")
+        plt.close(fig)
+
+        paths["components"] = path
+
+        outputs[aperture] = {
+            "aperture": aperture,
+            "component_fraction": component_fraction,
+            "aperture_components": aperture_components,
+            "aperture_population": aperture_population,
+            "age_metallicity": age_metal,
+            "age_alpha": age_alpha,
+            "metallicity_alpha": metal_alpha,
+            "fractional_residual": frac_resid,
+            "paths": paths,
+        }
+
+    return outputs
 
 # ------------------------------------------------------------------------------

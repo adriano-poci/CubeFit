@@ -135,6 +135,14 @@ v2.9:  Updated HyperCube construction settings for solve-optimised storage
 v2.10:  Added runtime aperture and fitted-energy thresholds for population tying
             and pass preliminary observability information to the solver for
             fitted-space finalization. 19 November 2026
+v2.11:   Added runtime `apertureKwargs` support in `loadCubeFit` for generating
+            detailed diagnostics for one or more explicitly selected apertures;
+        Added 99.9th-percentile absolute fractional-residual selection for
+            outlier-sensitive spectral diagnostics and distinguished this
+            metric from the median absolute fractional-residual `Q_s`;
+        Integrated aperture diagnostics through `plotting` using
+            reconstructed fit products without additional hypercube-model
+            reads. 23 November 2026
 """
 
 # need to set up the logger before any other imports
@@ -1483,15 +1491,9 @@ def modelcube_status(h5_path: str, x_global=None, require_float64: bool = True,
 
 # ------------------------------------------------------------------------------
 
-def parallel_spectrum_plots(
-    h5_or_path: str,
-    fit_metric: np.ndarray,
-    n: int,
-    plot_dir: plp.Path | str,
-    n_workers: int,
-    tag: str,
-    mask: np.ndarray | None = None,
-):
+def parallel_spectrum_plots(h5_or_path: str, fit_metric: np.ndarray, n: int,
+    plot_dir: plp.Path | str, n_workers: int, tag: str,
+    mask: np.ndarray | None = None, metric_label: str = r"$Q_{s}$"):
     """
     Memory-safe plotting:
       - Reads only needed rows from /DataCube and /ModelCube.
@@ -1531,6 +1533,7 @@ def parallel_spectrum_plots(
 
         L = int(model_ds.shape[1])
         obs = f["/ObsPix"][...] if "/ObsPix" in f else np.arange(L, dtype=np.float64)
+        wave = np.exp(obs)
 
         # Prefer provided mask; else load /Mask; else keep-all
         if mask is None and "/Mask" in f:
@@ -1543,10 +1546,8 @@ def parallel_spectrum_plots(
             if int(mask.size) != L:
                 raise ValueError(f"Mask length {mask.size} != L={L}")
 
-        print(
-            "[Plots] picks={} L={} mem≈{:.1f} MB for data+model rows"
-            .format(int(picks.size), L, float(picks.size * L * 16.0 / 1e6))
-        )
+        print("[Plots] picks={} L={} mem≈{:.1f} MB for data+model rows"
+            .format(int(picks.size), L, float(picks.size * L * 16.0 / 1e6)))
 
         data_sel  = np.empty((int(picks.size), L), dtype=np.float64)
         model_sel = np.empty((int(picks.size), L), dtype=np.float64)
@@ -1587,13 +1588,8 @@ def parallel_spectrum_plots(
         # --------------------------------------------------------
         denom = 0.5 * (dat + mod)
 
-        valid = (
-            mask
-            & np.isfinite(dat)
-            & np.isfinite(mod)
-            & np.isfinite(denom)
-            & (denom > 0.0)
-        )
+        valid = (mask & np.isfinite(dat) & np.isfinite(mod)
+            & np.isfinite(denom) & (denom > 0.0))
 
         frac_resid_pct = np.full(L, np.nan, dtype=np.float64,)
 
@@ -1614,15 +1610,15 @@ def parallel_spectrum_plots(
         # --------------------------------------------------------
         # Spectrum
         # --------------------------------------------------------
-        ax_spec.plot(obs[mask], dat[mask], lw=0.8, color='k', label='Data')
+        ax_spec.plot(wave[mask], dat[mask], lw=0.8, color='k', label='Data')
 
-        ax_spec.plot(obs[mask], mod[mask], lw=0.8, color='tab:red',
+        ax_spec.plot(wave[mask], mod[mask], lw=0.8, color='tab:red',
             label='Model')
 
         # --------------------------------------------------------
         # Fractional residual
         # --------------------------------------------------------
-        ax_resid.scatter(obs[valid], frac_resid_pct[valid], s=2,
+        ax_resid.scatter(wave[valid], frac_resid_pct[valid], s=2,
             color="tab:green", marker='^')
         ax_resid.axhline(0.0, lw=0.55, color="tab:green", alpha=0.7)
 
@@ -1631,11 +1627,11 @@ def parallel_spectrum_plots(
         # --------------------------------------------------------
         if mask_spans:
             for a, b in mask_spans:
-                x0 = float(obs[int(a)])
-                x1 = float(obs[int(max(a, b - 1))])
+                x0 = float(wave[int(a)])
+                x1 = float(wave[int(max(a, b - 1))])
 
                 if int(b) < L:
-                    x1 = float(obs[int(b)])
+                    x1 = float(wave[int(b)])
 
                 ax_spec.axvspan(x0, x1, color="0.2", alpha=0.12, zorder=0)
                 ax_resid.axvspan(x0, x1, color="0.2", alpha=0.12, zorder=0)
@@ -1644,7 +1640,8 @@ def parallel_spectrum_plots(
         # Q_s annotation
         # --------------------------------------------------------
         q_s = float(fit_metric[int(s_idx)])
-        ax_spec.text(0.015, 0.94, rf"$s={int(s_idx):d}\qquad Q_s={q_s:.2f}\%$",
+        ax_spec.text(0.015, 0.94,
+            rf"$s={int(s_idx):d}\qquad {metric_label}={q_s:.2f}\%$",
             transform=ax_spec.transAxes, ha="left", va="top", color="k")
 
         # --------------------------------------------------------
@@ -1655,7 +1652,7 @@ def parallel_spectrum_plots(
         ax_spec.tick_params(axis="x", labelbottom=False,)
 
         ax_resid.set_ylabel(r"$100\,r_{s,\lambda}\,[\%]$")
-        ax_resid.set_xlabel("log(\u03bb [\u212B])")
+        ax_resid.set_xlabel(r"$\lambda\ [{\rm \AA}]$")
 
         # Use a symmetric residual range so positive and negative
         # discrepancies have identical visual significance.
@@ -1683,7 +1680,7 @@ def parallel_spectrum_plots(
 # ------------------------------------------------------------------------------
 
 def plot_best_worst_spectrum_fits_stacked(h5_or_path: str,
-    fit_metric: np.ndarray, n_each: int = 3,
+    fit_metric: np.ndarray, n_each: int = 3, metric_label: str = r"$Q_{s}$",
     plot_path: plp.Path | str | None = None, mask: np.ndarray | None = None,
     title: str | None = None, tag: str = "best_worst",
     apertures=None) -> plp.Path:
@@ -1770,6 +1767,7 @@ def plot_best_worst_spectrum_fits_stacked(h5_or_path: str,
         L = int(model_ds.shape[1])
         obs = (np.asarray(f["/ObsPix"][...], dtype=np.float64) if "/ObsPix" in f
             else np.arange(L, dtype=np.float64))
+        wave = np.exp(obs)
 
         if mask is None and "/Mask" in f:
             m = np.asarray(f["/Mask"][...], dtype=bool).ravel()
@@ -1897,7 +1895,7 @@ def plot_best_worst_spectrum_fits_stacked(h5_or_path: str,
     # ------------------------------------------------------------
     # Plot
     # ------------------------------------------------------------
-    fig, ax = plt.subplots(figsize=plt.figaspect(5.0 / n_picks))
+    fig, ax = plt.subplots(figsize=plt.figaspect(5.0 / n_picks)*1.15)
 
     data_c = 'k'
     model_c = 'tab:red'
@@ -1910,12 +1908,12 @@ def plot_best_worst_spectrum_fits_stacked(h5_or_path: str,
         # --------------------------------------------------------
         # Data: D_{s,lambda}
         # --------------------------------------------------------
-        ax.plot(obs[mask], dat[mask], lw=0.8, color=data_c,
+        ax.plot(wave[mask], dat[mask], lw=0.8, color=data_c,
             solid_capstyle='round', zorder=2)
         # --------------------------------------------------------
         # Model: M_{s,lambda}
         # --------------------------------------------------------
-        ax.plot(obs[mask],mod[mask], lw=0.8, color=model_c,
+        ax.plot(wave[mask], mod[mask], lw=0.8, color=model_c,
             alpha=0.95, solid_capstyle='round', zorder=3)
         # --------------------------------------------------------
         # Fractional residual: 100 r_{s,lambda}
@@ -1926,7 +1924,7 @@ def plot_best_worst_spectrum_fits_stacked(h5_or_path: str,
 
         if np.any(valid_resid):
             resid_y = resid_off + residual_amp * resid / residual_scale
-            ax.scatter(obs[valid_resid], resid_y[valid_resid], s=2,
+            ax.scatter(wave[valid_resid], resid_y[valid_resid], s=2,
                 color=resid_c, alpha=0.95, marker='^', zorder=1)
         # r = 0 baseline.
         ax.axhline(resid_off, lw=0.45, color=resid_c, alpha=0.65, zorder=0)
@@ -1936,18 +1934,18 @@ def plot_best_worst_spectrum_fits_stacked(h5_or_path: str,
         # --------------------------------------------------------
         if mask_spans:
             for a, b in mask_spans:
-                x0 = float(obs[int(a)])
-                x1 = float(obs[int(max(a, b - 1))])
-
+                x0 = float(wave[int(a)])
+                x1 = float(wave[int(max(a, b-1))])
                 if int(b) < L:
-                    x1 = float(obs[int(b)])
-
+                    x1 = float(wave[int(b)])
                 ax.axvspan(x0, x1, color="0.2", alpha=0.08, zorder=0)
 
         # --------------------------------------------------------
         # Q_s annotation
         # --------------------------------------------------------
-        txt = rf"$s={int(s):d}\qquad Q_s={fit_metric_sel[j]:.2f}\%$"
+        if '$' in metric_label:
+            metric_label = metric_label.replace('$', '')
+        txt = rf"$s={int(s):d}\qquad {metric_label}={fit_metric_sel[j]:.2f}\%$"
         ax.text(0.01, off + 0.26, txt, ha='left', va='center',
             transform=ax.get_yaxis_transform(), color='k', path_effects=[
             PathEffects.withStroke(linewidth=2.0, foreground='white')])
@@ -1963,13 +1961,13 @@ def plot_best_worst_spectrum_fits_stacked(h5_or_path: str,
     # ------------------------------------------------------------
     # Axes
     # ------------------------------------------------------------
-    ax.set_xlim(float(np.nanmin(obs[mask])), float(np.nanmax(obs[mask])))
+    ax.set_xlim(float(np.nanmin(wave[mask])), float(np.nanmax(wave[mask])))
     # Leave approximately one residual-amplitude of room below the lowest
     # residual baseline, while retaining the tight upper extent.
     ymin = offsets[0] - residual_offset - 1.15 * residual_amp
     ymax = offsets[-1] + 0.50
     ax.set_ylim(ymin, ymax)
-    ax.set_xlabel("log(\u03bb [\u212B])")
+    ax.set_xlabel(r"$\lambda\ [{\rm \AA}]$")
     ax.set_ylabel("Normalised flux and fractional residual")
     ax.set_yticks([])
     ax.tick_params(axis="y", left=False, labelleft=False,)
@@ -3080,11 +3078,20 @@ def loadCubeFit(galaxy, mPath, decDir=None, nCuts=None, proj='i', SN=90,
     full=False, slope=1.30, IMF='KB', iso='pad', weighting='luminosity',
     lOrder=4, rescale=False, specRange=None, lsf=False, band='r', smask=None,
     method='fsf', varIMF=False, source='ppxf', redraw=False,
-    pplots=['sfh', 'spec', 'mw', 'proj', 'circ_alpha', 'atlas', 'radial'],
-    **kwargs):
+    pplots=['sfh', 'spec', 'mw', 'proj', 'circ_alpha', 'atlas', 'radial',
+        'aper'], **kwargs):
     """
     Load the CubeFit data for a given galaxy and model path.
     """
+    # Resolve all kwargs here before `_oneTimeSpec`
+    runTag = kwargs.pop('runTag', None)
+    validationPath = kwargs.pop('validationPath', None)
+    hdf5Dir = plp.Path(kwargs.pop('hdf5Dir', curdir/galaxy))
+    spectraPicks = kwargs.pop('spectraPicks', None)
+    projProps = np.atleast_1d(kwargs.pop('projProps', ['z', 't', 'a']))
+    projOrbs = np.atleast_1d(kwargs.pop('projOrbs', ['sa', 'la', 'bo']))
+    kwargsAtlas = kwargs.pop('kwargsAtlas', {})
+    apertureKwargs = kwargs.pop('apertureKwargs', None)
 
     # Directories
     bDir = mDir/'tri_models'/mPath
@@ -3374,8 +3381,6 @@ def loadCubeFit(galaxy, mPath, decDir=None, nCuts=None, proj='i', SN=90,
     intData = np.ma.masked_array(intData, mask=ftmMask)
 
     # Run identity and validation status.
-    runTag = kwargs.pop('runTag', None)
-    validationPath = kwargs.pop('validationPath', None)
     is_validation = validationPath is not None
 
     if runTag is not None:
@@ -3383,9 +3388,7 @@ def loadCubeFit(galaxy, mPath, decDir=None, nCuts=None, proj='i', SN=90,
         if not runTag:
             runTag = None
 
-    hdf5Dir = plp.Path(kwargs.pop('hdf5Dir', curdir/galaxy))
     hdf5Dir.mkdir(parents=True, exist_ok=True)
-
     suffix = f"_{runTag}" if runTag is not None else ""
     hdf5Path = hdf5Dir/f"hypercube_{nComp:{pred}d}_{lOrder:02d}{suffix}.h5"
 
@@ -3952,7 +3955,6 @@ def loadCubeFit(galaxy, mPath, decDir=None, nCuts=None, proj='i', SN=90,
     if 'spec' in pplots:
         logger.log("Generating spectrum plots...")
         with logger.capture_all_output():
-            spectraPicks = kwargs.pop('spectraPicks', None)
             if spectraPicks is not None:
                 spectraPicks = np.asarray(spectraPicks, dtype=np.int64)
                 if spectraPicks.ndim != 1:
@@ -3969,15 +3971,28 @@ def loadCubeFit(galaxy, mPath, decDir=None, nCuts=None, proj='i', SN=90,
                 fit_metric=fit_metric, n=20, plot_dir=str(figDir),
                 n_workers=best_processes, tag=f"{nComp:{pred}d}", mask=mask_arr)
             _ = plot_best_worst_spectrum_fits_stacked(h5_or_path=str(hdf5Path),
-                fit_metric=p999_abs_frac_resid, n_each=2,
-                plot_path=(figDir/\
-                    f"outlier_spectrum_fits_stacked_{nComp:{pred}d}.png"),
-                mask=mask_arr)
+                fit_metric=p999_abs_frac_resid, metric_label=r"$Q_{s,99.9}$",
+                n_each=2, mask=mask_arr, plot_path=(figDir/\
+                    f"outlier_spectrum_fits_stacked_{nComp:{pred}d}.png"))
             picks = plot_best_worst_spectrum_fits_stacked(
                 h5_or_path=str(hdf5Path), fit_metric=fit_metric, n_each=2,
                 plot_path=(figDir/f"spectrum_fits_stacked_{nComp:{pred}d}.png"),
                 mask=mask_arr, apertures=spectraPicks)
         plt.close('all')
+
+    if 'aper' in pplots and apertureKwargs is not None:
+        apertureKwargs = dict(apertureKwargs)
+        if "apertures" not in apertureKwargs:
+            raise ValueError("apertureKwargs requires an 'apertures' entry.")
+        apertures = apertureKwargs.pop("apertures")
+
+        logger.log('[CubeFit] Generating aperture diagnostics for '
+            f"apertures {list(apertures)}.")
+        apertureOut = cfp.plot_aperture_diagnostics(apertures=apertures,
+            arSOL=arSOL, aperMass=aperMass, umetals=umetals, uages=uages,
+            ualphas=ualphas, data_cube=data_cube, model_cube=model_cube, obs=obs,
+            mask=mask_arr, figDir=figDir, nComp=nComp, pred=pred,
+            fit_metric=fit_metric, nzComp=nzComp, **apertureKwargs)
 
     if 'otype' not in oDict['cutOn']:
         return
@@ -4465,8 +4480,6 @@ def loadCubeFit(galaxy, mPath, decDir=None, nCuts=None, proj='i', SN=90,
     
     if 'proj' in pplots and nComp > 3:
         logger.log("Generating projected maps...")
-        projProps = np.atleast_1d(kwargs.pop('projProps', ['z', 't', 'a']))
-        projOrbs = np.atleast_1d(kwargs.pop('projOrbs', ['sa', 'la', 'bo']))
         assert len(projProps) > 0, 'No projected properties specified.'
         assert len(projOrbs) > 0, 'No projected orbital types specified.'
         logger.log(f"Projecting properties {projProps} for orbital types "
@@ -4556,16 +4569,26 @@ def loadCubeFit(galaxy, mPath, decDir=None, nCuts=None, proj='i', SN=90,
                     f"{pp[0]} map limits: {pp[2]:.2f} to {pp[3]:.2f}"
                     for pp in propSpecs))
 
-                fig = plt.figure(figsize=plt.figaspect((yLen*1.1 / xLen) *
-                    (smask.sum() / omask.sum())) * (
-                    0.6 + 0.2 * (smask.sum() - 1)))
-                gs = gridspec.GridSpec(smask.sum(), omask.sum(), hspace=0.0,
-                    wspace=0.0)
+                nrows = int(smask.sum())
+                ncols = int(omask.sum())
+                map_aspect = float(ymax-ymin)/float(xmax-xmin)
+                cell_width = 2.4
+                cbar_fraction = 0.08
+                map_width = ncols*cell_width
+                cbar_width = cbar_fraction*cell_width
+                fig_width = map_width+cbar_width
+                fig_height = nrows*cell_width*map_aspect
+                fig = plt.figure(figsize=np.array((fig_width, fig_height))*0.75)
+                width_ratios = [1.0]*ncols+[cbar_fraction]
+                gs = gridspec.GridSpec(nrows, ncols+1, figure=fig,
+                    width_ratios=width_ratios, left=0.0, right=1.0, bottom=0.0,
+                    top=1.0, hspace=0.0, wspace=0.0)
                 for ri, (prop, label, vmin, vmax) in enumerate(propSpecs):
                     mappable = None
                     for oi, (orb_key, otype) in enumerate(zip(projOrbs,
                         orbSpecs)):
                         ax = fig.add_subplot(gs[ri, oi])
+                        ax.set_aspect("equal", adjustable="box")
                         arr = maps[prop][orb_key]
                         arr = np.ma.masked_invalid(arr)[binNum]
                         # vmin = np.ma.min(arr) if np.ma.any(arr) else vmin
@@ -4593,8 +4616,8 @@ def loadCubeFit(galaxy, mPath, decDir=None, nCuts=None, proj='i', SN=90,
                                 transform=ax.transAxes,
                                 path_effects=[PathEffects.withStroke(
                                 linewidth=1.5, foreground="k")],)
-                        if ax.get_subplotspec().is_last_col():
-                            cax = POT.attachAxis(ax, "right", 0.1)
+                        if oi == ncols-1:
+                            cax = fig.add_subplot(gs[ri, -1])
                             cb = plt.colorbar(mappable, cax=cax,
                                 orientation="vertical")
                             lT = cax.text(0.5, 0.5, label, va="center",
@@ -4610,12 +4633,12 @@ def loadCubeFit(galaxy, mPath, decDir=None, nCuts=None, proj='i', SN=90,
                                 rotation=270,)
                             cb.set_ticks([])
 
-                BIG = fig.add_subplot(gs[:])
+                BIG = fig.add_subplot(gs[:, :ncols])
                 BIG.set_frame_on(False)
                 BIG.set_xticks([])
                 BIG.set_yticks([])
-                BIG.set_xlabel(r"$x\ [{\rm arcsec}]$", labelpad=20)
-                BIG.set_ylabel(r"$y\ [{\rm arcsec}]$", labelpad=30)
+                BIG.set_xlabel(r'$x\ [{\rm arcsec}]$', labelpad=20)
+                BIG.set_ylabel(r'$y\ [{\rm arcsec}]$', labelpad=30)
 
                 fig.savefig(figDir/
                     f"orbitMaps_{nComp:{pred}d}_i{proj}{tag}_{lOrder:02d}.png")
@@ -4626,11 +4649,9 @@ def loadCubeFit(galaxy, mPath, decDir=None, nCuts=None, proj='i', SN=90,
                 pass
     if 'atlas' in pplots:
         try:
-            kwargsAtlas = kwargs.pop('kwargsAtlas', {})
-            atlas = cfp.plot_chemodynamical_atlas(
-                arSOL=arSOL, umetals=umetals, uages=uages,
-                ualphas=ualphas, nzComp=nzComp, pred=pred, oDict=oDict,
-                otypes=otypes, rM=rM, lZMSign=lZMSign,
+            atlas = cfp.plot_chemodynamical_atlas(arSOL=arSOL, umetals=umetals,
+                uages=uages, ualphas=ualphas, nzComp=nzComp, pred=pred,
+                oDict=oDict, otypes=otypes, rM=rM, lZMSign=lZMSign,
                 lXMSign=lXMSign, lLMSign=lLMSign, save_path=figDir/
                 f"chemodynamical_atlas_{nComp:{pred}d}_i{proj}{tag}_"
                 f"{lOrder:02d}.png", cmap=moncmapr, **kwargsAtlas)
