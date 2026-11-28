@@ -95,9 +95,9 @@ def main():
             [-0.2, 0.0, 0.2, 0.4, 0.6])
     if propDict['nCuts'] == 20:
         propDict['validationPath'] = str(curdir/args.galaxy/
-            'hypercube_3_01_SSPOffset.h5')
+            'hypercube_3_01_SSPOffset.smooth.h5')
         propDict['validationError'] = 'stat'
-        propDict['runTag'] = 'stat.SSPOffset'
+        propDict['runTag'] = 'stat.SSPOffset.smooth'
         # propDict['streaming'] = False
         # propDict['runTag'] = 'monolithic'
         # propDict['sspIdx'] = [[], [], []]
@@ -106,8 +106,7 @@ def main():
         # propDict['streaming'] = False
         # propDict['runTag'] = 'monolithic'
         # propDict['sspIdx'] = [[], [], []]
-        propDict['specRange'] = [4700, 6250]
-        propDict['warm'] = 'resume'
+        # propDict['warm'] = 'resume'
         propDict['lOrder'] = 1
         propDict['runnerKwargs']['spatial_mask'] = {'exclude_radius': 1.0}
         propDict['runnerKwargs']['minimum_l2_rss_rtol'] = 1e-6
@@ -118,17 +117,16 @@ def main():
         propDict['sspIdx'] = ([-1.79, -1.26, -0.6, -0.25, 0.0, 0.15, 0.26],
             [4.0, 5.0, 7.0, 10.5, 11.5, 12.5, 13.5],
             [0.0, 0.2, 0.4])
-        propDict['runTag'] = 'SSPOffset'
+        propDict['runTag'] = 'SSPOffset.smooth'
         # propDict['streaming'] = False
         # propDict['runTag'] = 'monolithic'
         # propDict['sspIdx'] = [[], [], []]
-        propDict['specRange'] = [4700, 6250]
-        propDict['warm'] = 'zeros'
+        # propDict['warm'] = 'zeros'
         propDict['lOrder'] = 1
         propDict['runnerKwargs']['spatial_mask'] = {'exclude_radius': 1.0}
         propDict['runnerKwargs']['minimum_l2_rss_rtol'] = 1e-6
         propDict['runnerKwargs']['minimum_l2_at_zero'] = True
-        # propDict['runnerKwargs']['regularisation_scale'] = 1e-4
+        propDict['runnerKwargs']['regularisation_scale'] = 1e-1
     propDict['spectraPicks'] = [787, 1979, 1039, 1025][::-1]
     print(propDict)
 

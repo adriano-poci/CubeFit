@@ -4086,11 +4086,11 @@ def loadCubeFit(galaxy, mPath, decDir=None, nCuts=None, proj='i', SN=90,
             if not isinstance(bulgeComps, type(None)) and bulgeComps.size > 0:
                 bulgeSFH = arSOL[bulgeComps, :, :, :].sum(axis=0)/np.sum(arSOL)
 
-            coSFH = np.ma.masked_less_equal(coSFH, 0.0)
-            laSFH = np.ma.masked_less_equal(laSFH, 0.0)
-            boSFH = np.ma.masked_less_equal(boSFH, 0.0)
-            diskSFH = np.ma.masked_less_equal(diskSFH, 0.0)
-            bulgeSFH = np.ma.masked_less_equal(bulgeSFH, 0.0)
+            # coSFH = np.ma.masked_less_equal(coSFH, 0.0)
+            # laSFH = np.ma.masked_less_equal(laSFH, 0.0)
+            # boSFH = np.ma.masked_less_equal(boSFH, 0.0)
+            # diskSFH = np.ma.masked_less_equal(diskSFH, 0.0)
+            # bulgeSFH = np.ma.masked_less_equal(bulgeSFH, 0.0)
 
             minZ, maxZ = np.min(umetals), np.max(umetals)
             minT, maxT = np.min(uages), np.max(uages)
@@ -4106,6 +4106,15 @@ def loadCubeFit(galaxy, mPath, decDir=None, nCuts=None, proj='i', SN=90,
                 np.ma.min(boSFH[boSFH>0]) if np.ma.any(boSFH>0) else 1e10)))
             wmin = np.max((sfhMin, -12))
             print(f"SFH plot limits: {wmin:.2f} ({sfhMin:.2f}) to {wmax:.2f}")
+            coPlotArr = np.full_like(coSFH, wmin)
+            laPlotArr = np.full_like(laSFH, wmin)
+            boPlotArr = np.full_like(boSFH, wmin)
+            copositive = (coSFH>0) & np.isfinite(coSFH)
+            lapositive = (laSFH>0) & np.isfinite(laSFH)
+            bopositive = (boSFH>0) & np.isfinite(boSFH)
+            coPlotArr[copositive] = np.ma.log10(coSFH[copositive])
+            laPlotArr[lapositive] = np.ma.log10(laSFH[lapositive])
+            boPlotArr[bopositive] = np.ma.log10(boSFH[bopositive])
 
             fig = plt.figure(figsize=plt.figaspect(3./4.)*1.1)
             gs = gridspec.GridSpec(3, nAlphas, hspace=0., wspace=0.)
@@ -4119,7 +4128,7 @@ def loadCubeFit(galaxy, mPath, decDir=None, nCuts=None, proj='i', SN=90,
                         rotation=0, path_effects=[
                         PathEffects.withStroke(linewidth=1.5, foreground='k')])
                 cnt = ax.pcolormesh(ageEdges, metalEdges,
-                    np.ma.log10(coSFH[:, :, ali]), shading='flat',
+                    coPlotArr[:, :, ali], shading='flat',
                     cmap=moncmapr, norm=Normalize(vmin=wmin, vmax=wmax))
                 ax.set_xlim(ageEdges[0], ageEdges[-1])
                 ax.set_ylim(metalEdges[0], metalEdges[-1])
@@ -4139,7 +4148,7 @@ def loadCubeFit(galaxy, mPath, decDir=None, nCuts=None, proj='i', SN=90,
                         PathEffects.withStroke(linewidth=1.5, foreground='k')])
                 ax = fig.add_subplot(gs[1, ali])
                 ax.pcolormesh(ageEdges, metalEdges,
-                    np.ma.log10(laSFH[:, :, ali]), shading='flat',
+                    laPlotArr[:, :, ali], shading='flat',
                     cmap=moncmapr, norm=Normalize(vmin=wmin, vmax=wmax))
                 ax.set_xlim(ageEdges[0], ageEdges[-1])
                 ax.set_ylim(metalEdges[0], metalEdges[-1])
@@ -4154,7 +4163,7 @@ def loadCubeFit(galaxy, mPath, decDir=None, nCuts=None, proj='i', SN=90,
                         foreground='k')])
                 ax = fig.add_subplot(gs[2, ali])
                 ax.pcolormesh(ageEdges, metalEdges, 
-                    np.ma.log10(boSFH[:, :, ali]), shading='flat',
+                    boPlotArr[:, :, ali], shading='flat',
                     cmap=moncmapr, norm=Normalize(vmin=wmin, vmax=wmax))
                 ax.set_xlim(ageEdges[0], ageEdges[-1])
                 ax.set_ylim(metalEdges[0], metalEdges[-1])
@@ -4203,6 +4212,13 @@ def loadCubeFit(galaxy, mPath, decDir=None, nCuts=None, proj='i', SN=90,
                 dbmin = np.max((dbsMin, -12))
                 print(f"DB plot limits: {dbmin:.2f} ({dbsMin:.2f}) to "
                     f"{dbmax:.2f}")
+                dPlotArr = np.full_like(diskSFH, dbmin)
+                bPlotArr = np.full_like(bulgeSFH, dbmin)
+                diskPositive = (diskSFH>0) & np.isfinite(diskSFH)
+                bulgePositive = (bulgeSFH>0) & np.isfinite(bulgeSFH)
+                dPlotArr[diskPositive] = np.ma.log10(diskSFH[diskPositive])
+                bPlotArr[bulgePositive] = np.ma.log10(bulgeSFH[bulgePositive])
+
                 fig = plt.figure(figsize=plt.figaspect(3./4.))
                 gs = gridspec.GridSpec(2, nAlphas, hspace=0., wspace=0.)
                 # one column per alpha, 3 orbit types
@@ -4217,7 +4233,7 @@ def loadCubeFit(galaxy, mPath, decDir=None, nCuts=None, proj='i', SN=90,
                                 foreground='k')])
                     
                     cnt = ax.pcolormesh(ageEdges, metalEdges,
-                        np.ma.log10(diskSFH[:, :, ali]), shading='flat',
+                        dPlotArr[:, :, ali], shading='flat',
                         cmap=moncmapr, norm=Normalize(vmin=dbmin, vmax=dbmax))
                     ax.set_xlim(ageEdges[0], ageEdges[-1])
                     ax.set_ylim(metalEdges[0], metalEdges[-1])
@@ -4238,7 +4254,7 @@ def loadCubeFit(galaxy, mPath, decDir=None, nCuts=None, proj='i', SN=90,
                             path_effects=[PathEffects.withStroke(linewidth=1.5, foreground='k')])
                     ax = fig.add_subplot(gs[1, ali])
                     ax.pcolormesh(ageEdges, metalEdges,
-                        np.ma.log10(bulgeSFH[:, :, ali]), shading='flat',
+                        bPlotArr[:, :, ali], shading='flat',
                         cmap=moncmapr, norm=Normalize(vmin=dbmin, vmax=dbmax))
                     ax.set_xlim(ageEdges[0], ageEdges[-1])
                     ax.set_ylim(metalEdges[0], metalEdges[-1])
@@ -4306,14 +4322,16 @@ def loadCubeFit(galaxy, mPath, decDir=None, nCuts=None, proj='i', SN=90,
 
             fig2 = plt.figure(figsize=plt.figaspect(1./3.)*0.6)
             gs2 = gridspec.GridSpec(1, 3, wspace=0.0, hspace=0.0)
-            panels = [(coZalpha, r'$z$-tube'),
-                (laZalpha, r'$x$-tube'), (boZalpha, r'box')]
+            panels = [(coZalpha.T, r'$z$-tube'),
+                (laZalpha.T, r'$x$-tube'), (boZalpha.T, r'box')]
             for pi, (arr, title) in enumerate(panels):
                 ax = fig2.add_subplot(gs2[0, pi])
                 # arr shape (nMetals, nAlphas) -> transpose for imshow so
                 # y=alpha
-                plotArr = np.ma.masked_less_equal(arr.T, 0.0)
-                im = ax.pcolormesh(metalEdges, alphaEdges, np.ma.log10(plotArr),
+                plotArr = np.full_like(arr, vmin2, dtype=np.float64)
+                positive = np.isfinite(arr) & (arr > 0.0)
+                plotArr[positive] = np.log10(arr[positive])
+                im = ax.pcolormesh(metalEdges, alphaEdges, plotArr,
                     shading='flat', cmap=moncmapr,
                     norm=Normalize(vmin=vmin2, vmax=vmax2))
                 lT = ax.text(1e-2, 1e-2, title, va='bottom', ha='left',
@@ -4372,8 +4390,10 @@ def loadCubeFit(galaxy, mPath, decDir=None, nCuts=None, proj='i', SN=90,
                 # arr shape (nMetals, nAlphas) -> transpose for imshow so
                 # y=alpha
                 arr = np.compress(mask, chemSFH, axis=1).sum(axis=1).T
-                plotArr = np.ma.masked_less_equal(arr, 0.0)
-                im = ax.pcolormesh(metalEdges, alphaEdges, np.ma.log10(plotArr),
+                plotArr = np.full_like(arr, vmin3, dtype=np.float64)
+                positive = np.isfinite(arr) & (arr > 0.0)
+                plotArr[positive] = np.log10(arr[positive])
+                im = ax.pcolormesh(metalEdges, alphaEdges, plotArr,
                     shading='flat', cmap=moncmapr,
                     norm=Normalize(vmin=vmin3, vmax=vmax3))
                 lT = ax.text(1e-2, 1e-2, labels[pi], va='bottom', ha='left',
@@ -4424,24 +4444,30 @@ def loadCubeFit(galaxy, mPath, decDir=None, nCuts=None, proj='i', SN=90,
             gs4 = gridspec.GridSpec(2, 2, wspace=0.0, hspace=0.0)
             ax = fig4.add_subplot(gs4[2])
             # arr shape (nMetals, nAlphas) -> transpose for imshow so y=alpha
-            plotArr = np.ma.masked_less_equal(metalAlpha, 0.0)
-            im = ax.pcolormesh(metalEdges, alphaEdges, np.ma.log10(plotArr),
+            plotArr = np.full_like(metalAlpha, vmin4, dtype=np.float64)
+            positive = np.isfinite(metalAlpha) & (metalAlpha > 0.0)
+            plotArr[positive] = np.log10(metalAlpha[positive])
+            im = ax.pcolormesh(metalEdges, alphaEdges, plotArr,
                 shading='flat', cmap=moncmapr,
                 norm=Normalize(vmin=vmin4, vmax=vmax4))
             ax.set_xlabel(r'$[Z/H]$')
             ax.set_ylabel(r'$[\alpha/Fe]$')
             ax = fig4.add_subplot(gs4[0])
             # (nMetal, nAge) -> (nAge, nMetal)
-            plotArr = np.ma.masked_less_equal(metalAge, 0.0)
-            im = ax.pcolormesh(metalEdges, ageEdges, np.ma.log10(plotArr),
+            plotArr = np.full_like(metalAge, vmin4, dtype=np.float64)
+            positive = np.isfinite(metalAge) & (metalAge > 0.0)
+            plotArr[positive] = np.log10(metalAge[positive])
+            im = ax.pcolormesh(metalEdges, ageEdges, plotArr,
                 shading='flat', cmap=moncmapr,
                 norm=Normalize(vmin=vmin4, vmax=vmax4))
             ax.set_xticklabels([])
             ax.set_ylabel(rf"$t\ [{UTS.gyr}]$")
             ax = fig4.add_subplot(gs4[3])
             # (nAge, nAlpha) -> (nAlpha, nAge)
-            plotArr = np.ma.masked_less_equal(ageAlpha, 0.0)
-            im = ax.pcolormesh(ageEdges, alphaEdges, np.ma.log10(plotArr),
+            plotArr = np.full_like(ageAlpha, vmin4, dtype=np.float64)
+            positive = np.isfinite(ageAlpha) & (ageAlpha > 0.0)
+            plotArr[positive] = np.log10(ageAlpha[positive])
+            im = ax.pcolormesh(ageEdges, alphaEdges, plotArr,
                 shading='flat', cmap=moncmapr,
                 norm=Normalize(vmin=vmin4, vmax=vmax4))
             ax.set_yticklabels([])
