@@ -2750,6 +2750,8 @@ def plot_x_global_projections(h5_path: str, save_path=None,
         age_alpha = np.sum(frac, axis=(0, 1))
         metal_alpha = np.sum(frac, axis=(0, 2))
         age_dist = np.sum(frac, axis=(0, 1, 3))
+        metal_dist = np.sum(frac, axis=(0, 2, 3))
+        alpha_dist = np.sum(frac, axis=(0, 1, 2))
         comp_age = np.sum(frac, axis=(1, 3))
         comp_metal = np.sum(frac, axis=(2, 3))
         comp_alpha = np.sum(frac, axis=(1, 2))
@@ -2763,6 +2765,8 @@ def plot_x_global_projections(h5_path: str, save_path=None,
             "age_alpha": age_alpha,
             "metallicity_alpha": metal_alpha,
             "age_distribution": age_dist,
+            "metallicity_distribution": metal_dist,
+            "alpha_distribution": alpha_dist,
             "component_age": comp_age,
             "component_metallicity": comp_metal,
             "component_alpha": comp_alpha,
@@ -2931,25 +2935,56 @@ def plot_x_global_projections(h5_path: str, save_path=None,
 
         rel_l2 = delta_l2/max(norm_raw, 1e-300)
         rel_l1 = delta_l1/max(float(np.sum(np.abs(X_compare))), 1e-300)
-        cosine = float(np.sum(X*X_compare)) \
-            / max(norm_final*norm_raw, 1e-300)
+        cosine = float(np.sum(X*X_compare))/max(
+            norm_final*norm_raw, 1e-300)
 
         raw_nz = int(np.count_nonzero(X_compare > 0.0))
         final_nz = int(np.count_nonzero(X > 0.0))
 
-        age_delta = (
-            final["age_distribution"]-raw["age_distribution"])
-        comp_delta = (
-            final["component_mass_fraction"]
-            - raw["component_mass_fraction"])
+        age_delta = (final["age_distribution"]
+            -raw["age_distribution"])
+        metal_delta = (final["metallicity_distribution"]
+            -raw["metallicity_distribution"])
+        alpha_delta = (final["alpha_distribution"]
+            -raw["alpha_distribution"])
 
+        delta_am = (final["age_metallicity"]
+            -raw["age_metallicity"])
+        delta_aa = final["age_alpha"]-raw["age_alpha"]
+        delta_za = (final["metallicity_alpha"]
+            -raw["metallicity_alpha"])
+
+        comp_delta = (final["component_mass_fraction"]
+            -raw["component_mass_fraction"])
         comp_delta_l2 = np.linalg.norm(delta, axis=1)
         raw_comp_l2 = np.linalg.norm(X_compare, axis=1)
         final_comp_l2 = np.linalg.norm(X, axis=1)
+
         comp_cosine = np.divide(
             np.sum(X*X_compare, axis=1), raw_comp_l2*final_comp_l2,
             out=np.full(C, np.nan, dtype=np.float64),
             where=(raw_comp_l2 > 0.0) & (final_comp_l2 > 0.0))
+
+        # Compare population means within each physical component.
+        def _component_mean(projected, key, coords):
+            weights = projected[key]
+            mass = projected["component_mass_fraction"]
+
+            return np.divide(
+                weights@coords, mass,
+                out=np.full(C, np.nan, dtype=np.float64),
+                where=mass > 0.0)
+
+        raw_mean_age = _component_mean(
+            raw, "component_age", ages)
+        raw_mean_metal = _component_mean(
+            raw, "component_metallicity", metals)
+        raw_mean_alpha = _component_mean(
+            raw, "component_alpha", alphas)
+
+        comp_mean_age_delta = mean_age-raw_mean_age
+        comp_mean_metal_delta = mean_metal-raw_mean_metal
+        comp_mean_alpha_delta = mean_alpha-raw_mean_alpha
 
         youngest = int(np.argmin(ages))
         young_age = float(ages[youngest])
@@ -2971,62 +3006,143 @@ def plot_x_global_projections(h5_path: str, save_path=None,
         print(f"minimum-L2 fraction  : {young_final:.8e}")
         print(f"young fraction delta : {young_delta:+.8e}")
 
-        comparison_figure = plt.figure(figsize=(12.0, 8.5))
-        cgs = comparison_figure.add_gridspec(
-            2, 3, hspace=0.34, wspace=0.30)
+        print("\nPopulation redistribution (global fractions)")
+        print(f"age L1               : {np.sum(np.abs(age_delta)):.8e}")
+        print(f"metallicity L1       : {np.sum(np.abs(metal_delta)):.8e}")
+        print(f"alpha L1             : {np.sum(np.abs(alpha_delta)):.8e}")
+        print(f"age-metallicity L1   : {np.sum(np.abs(delta_am)):.8e}")
+        print(f"age-alpha L1         : {np.sum(np.abs(delta_aa)):.8e}")
+        print(f"metallicity-alpha L1 : {np.sum(np.abs(delta_za)):.8e}")
 
+        # --------------------------------------------------------------
+        # Comparison figure: distributions, correlations, and components.
+        # --------------------------------------------------------------
+        comparison_figure = plt.figure(figsize=(16.0, 12.0))
+        cgs = comparison_figure.add_gridspec(
+            3, 4, hspace=0.42, wspace=0.34)
+
+        def _plot_distribution(ax, coords, raw_dist, final_dist,
+            xlabel, title):
+
+            ax.plot(coords, raw_dist, "o-", lw=1.0, label="pure KKT")
+            ax.plot(coords, final_dist, "s--", lw=1.0,
+                label="minimum-L2")
+            ax.set_xlabel(xlabel)
+            ax.set_ylabel("Coefficient fraction")
+            ax.set_title(title)
+
+        def _plot_redistribution(ax, coords, values, xlabel, title):
+            ax.axhline(0.0, color="0.4", lw=0.7)
+            ax.plot(coords, values, "o-", lw=1.0)
+            ax.set_xlabel(xlabel)
+            ax.set_ylabel(r"$f_{\rm minL2}-f_{\rm KKT}$")
+            ax.set_title(title)
+
+        # Row 1: global marginal distributions.
         ax = comparison_figure.add_subplot(cgs[0, 0])
-        ax.plot(ages, raw["age_distribution"], "o-", label="pure KKT")
-        ax.plot(ages, final["age_distribution"], "s--", label="minimum-L2")
-        ax.set_xlabel("Age [Gyr]")
-        ax.set_ylabel("Coefficient fraction")
-        ax.set_title("Global SFH")
-        ax.legend(frameon=False)
+        _plot_distribution(ax, ages, raw["age_distribution"],
+            final["age_distribution"], "Age [Gyr]", "Global SFH")
+        ax.legend(frameon=False, fontsize=8)
 
         ax = comparison_figure.add_subplot(cgs[0, 1])
-        ax.bar(ages, age_delta, width=0.35*np.min(np.diff(ages)))
-        ax.axhline(0.0, color="0.4", lw=0.7)
-        ax.set_xlabel("Age [Gyr]")
-        ax.set_ylabel(r"$f_{\rm minL2}-f_{\rm KKT}$")
-        ax.set_title("Age redistribution")
+        _plot_redistribution(ax, ages, age_delta,
+            "Age [Gyr]", "Age redistribution")
 
         ax = comparison_figure.add_subplot(cgs[0, 2])
-        delta_am = (
-            final["age_metallicity"]-raw["age_metallicity"])
-        vmax_delta = float(np.max(np.abs(delta_am)))
+        _plot_distribution(ax, alphas, raw["alpha_distribution"],
+            final["alpha_distribution"],
+            r"$[\alpha/{\rm Fe}]$", "Alpha distribution")
+
+        ax = comparison_figure.add_subplot(cgs[0, 3])
+        _plot_redistribution(ax, alphas, alpha_delta,
+            r"$[\alpha/{\rm Fe}]$", "Alpha redistribution")
+
+        # Row 2: all three pairwise SSP redistribution maps.
+        vmax_delta = max(
+            float(np.max(np.abs(delta_am))),
+            float(np.max(np.abs(delta_aa))),
+            float(np.max(np.abs(delta_za))))
+
+        vmax_delta = max(vmax_delta, 1e-15)
         delta_norm = mcolors.TwoSlopeNorm(
             vmin=-vmax_delta, vcenter=0.0, vmax=vmax_delta)
-        delta_mesh = ax.pcolormesh(
-            age_edges, metal_edges, delta_am, cmap="coolwarm",
-            norm=delta_norm, shading="flat")
-        ax.set_xlabel("Age [Gyr]")
-        ax.set_ylabel(r"$[Z/H]$")
-        ax.set_title(r"$\Delta$ age--metallicity")
-        comparison_figure.colorbar(delta_mesh, ax=ax, pad=0.02)
 
-        ax = comparison_figure.add_subplot(cgs[1, 0])
-        ax.plot(np.arange(C)+1, comp_delta, lw=0.9)
+        maps = (
+            (delta_am, age_edges, metal_edges,
+                "Age [Gyr]", r"$[Z/H]$",
+                r"$\Delta$ age--metallicity"),
+            (delta_aa.T, age_edges, alpha_edges,
+                "Age [Gyr]", r"$[\alpha/{\rm Fe}]$",
+                r"$\Delta$ age--alpha"),
+            (delta_za.T, metal_edges, alpha_edges,
+                r"$[Z/H]$", r"$[\alpha/{\rm Fe}]$",
+                r"$\Delta$ metallicity--alpha"),
+        )
+
+        map_axes = []
+        delta_mesh = None
+
+        for jj, (values, xedges, yedges, xlabel, ylabel,
+            title) in enumerate(maps):
+
+            ax = comparison_figure.add_subplot(cgs[1, jj])
+            delta_mesh = ax.pcolormesh(
+                xedges, yedges, values, cmap="coolwarm",
+                norm=delta_norm, shading="flat")
+
+            ax.set_xlabel(xlabel)
+            ax.set_ylabel(ylabel)
+            ax.set_title(title)
+            map_axes.append(ax)
+
+        cax = comparison_figure.add_subplot(cgs[1, 3])
+        cax.set_axis_off()
+        cbax = cax.inset_axes([0.05, 0.05, 0.10, 0.90])
+        cb = comparison_figure.colorbar(delta_mesh, cax=cbax)
+        cb.set_label(r"$f_{\rm minL2}-f_{\rm KKT}$")
+
+        # Row 3: component-level redistribution.
+        components = np.arange(C, dtype=np.int64)+1
+
+        ax = comparison_figure.add_subplot(cgs[2, 0])
+        ax.plot(components, comp_delta, lw=0.9)
         ax.axhline(0.0, color="0.4", lw=0.7)
         ax.set_xlabel("Physical component")
         ax.set_ylabel(r"$\Delta$ mass fraction")
         ax.set_title("Component mass redistribution")
 
-        ax = comparison_figure.add_subplot(cgs[1, 1])
-        ax.semilogy(
-            np.arange(C)+1, np.maximum(comp_delta_l2, 1e-300), lw=0.9)
+        ax = comparison_figure.add_subplot(cgs[2, 1])
+        ax.semilogy(components, np.maximum(comp_delta_l2, 1e-300),
+            lw=0.9)
         ax.set_xlabel("Physical component")
         ax.set_ylabel(r"$||\Delta x_c||_2$")
         ax.set_title("Component coefficient change")
 
-        ax = comparison_figure.add_subplot(cgs[1, 2])
+        ax = comparison_figure.add_subplot(cgs[2, 2])
         good = np.isfinite(comp_cosine)
-        ax.plot(
-            np.arange(C)[good]+1, comp_cosine[good], ".", markersize=4)
+
+        if np.any(good):
+            ax.plot(components[good], comp_cosine[good],
+                ".", markersize=4)
+            ax.set_ylim(
+                min(0.95, float(np.min(comp_cosine[good]))-0.01),
+                1.002)
+
         ax.axhline(1.0, color="0.4", lw=0.7)
         ax.set_xlabel("Physical component")
         ax.set_ylabel("Cosine similarity")
         ax.set_title("Component population similarity")
-        ax.set_ylim(min(0.95, np.nanmin(comp_cosine[good])-0.01), 1.002)
+
+        ax = comparison_figure.add_subplot(cgs[2, 3])
+        ax.axhline(0.0, color="0.4", lw=0.7)
+        ax.plot(components, comp_mean_alpha_delta, "o-",
+            lw=0.8, ms=2.5, label=r"$\Delta\langle\alpha\rangle$")
+        ax.plot(components, comp_mean_metal_delta, "s--",
+            lw=0.8, ms=2.5, label=r"$\Delta\langle Z/H\rangle$")
+        ax.set_xlabel("Physical component")
+        ax.set_ylabel("Change in mean abundance [dex]")
+        ax.set_title("Component chemical redistribution")
+        ax.legend(frameon=False, fontsize=8)
 
         comparison_figure.suptitle(
             "Pure KKT versus minimum-L2 population solution",
@@ -3045,9 +3161,23 @@ def plot_x_global_projections(h5_path: str, save_path=None,
             "final_positive_support": final_nz,
             "age_distribution_pure_kkt": raw["age_distribution"],
             "age_distribution_delta": age_delta,
+            "metallicity_distribution_pure_kkt":
+                raw["metallicity_distribution"],
+            "metallicity_distribution_delta": metal_delta,
+            "alpha_distribution_pure_kkt": raw["alpha_distribution"],
+            "alpha_distribution_delta": alpha_delta,
+            "age_metallicity_delta": delta_am,
+            "age_alpha_delta": delta_aa,
+            "metallicity_alpha_delta": delta_za,
             "component_mass_delta": comp_delta,
             "component_delta_l2": comp_delta_l2,
             "component_cosine_similarity": comp_cosine,
+            "component_mean_age_pure_kkt": raw_mean_age,
+            "component_mean_metallicity_pure_kkt": raw_mean_metal,
+            "component_mean_alpha_pure_kkt": raw_mean_alpha,
+            "component_mean_age_delta": comp_mean_age_delta,
+            "component_mean_metallicity_delta": comp_mean_metal_delta,
+            "component_mean_alpha_delta": comp_mean_alpha_delta,
             "youngest_age": young_age,
             "young_fraction_pure_kkt": young_raw,
             "young_fraction_minimum_l2": young_final,
@@ -3082,6 +3212,8 @@ def plot_x_global_projections(h5_path: str, save_path=None,
         "age_alpha": final["age_alpha"],
         "metallicity_alpha": final["metallicity_alpha"],
         "age_distribution": final["age_distribution"],
+        "metallicity_distribution": final["metallicity_distribution"],
+        "alpha_distribution": final["alpha_distribution"],
         "component_age": final["component_age"],
         "component_metallicity": final["component_metallicity"],
         "component_alpha": final["component_alpha"],
